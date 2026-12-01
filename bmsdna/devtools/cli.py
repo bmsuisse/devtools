@@ -2684,7 +2684,7 @@ def _clean_caches(
     unknown = sorted(set(only or []) - {r.id for r in rows})
     if unknown:
         raise typer.BadParameter(f"--only: no such cache row (or below --min-mb): {', '.join(unknown)}")
-    plans = cleanup_scan_mod.plan_clean(rows, only, older_than_days)
+    plans = cleanup_scan_mod.plan_clean(rows, only, older_than_days, home)
     results = [cleanup_scan_mod.run_clean(p, home, execute=yes) for p in plans]
     free_after = round(shutil.disk_usage(home).free / 2**30, 1)
     if as_json:

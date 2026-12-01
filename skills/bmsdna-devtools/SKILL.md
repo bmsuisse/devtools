@@ -216,7 +216,9 @@ read-only overviews of caches, stale `node_modules`/`.venv`/Rust `target`/.NET `
 a `safe` / `review` verdict. They are the scan step of the `dev-cleanup` skill, next to `bdt cleanup worktrees`.
 `bdt cleanup caches --clean [--older-than-days N] [--only ID ...] [--yes]` then empties the `low`-risk caches (or the
 named ids) itself; without `--yes` it only lists the steps. `--older-than-days` (alias `--fewer-days`) uses the tool's
-own age option or file dates and skips caches that cannot be cut by age safely.
+own age option or file dates (bun, uv, pip, ...) and skips caches that cannot be cut by age safely. A missing CLI
+is never an error (file fallback or skip); uv's age prune is skipped while any uv process runs (not from `uv run`); bun entries / uv archives that a
+`node_modules` / venv under `$HOME` symlinks into (`--backend=symlink`, `--link-mode=symlink`) are kept.
 `bdt cleanup claude-home [root]` is the read-only report for Claude Code leftovers (old plugin versions in
 `~/.claude/plugins/cache`, `.claude/worktrees` dirs git no longer knows); `bdt cleanup claude-plugins [PATH ...] [--yes]`
 removes the stale plugin versions (without `--yes` it only lists them). Both work on Windows.
