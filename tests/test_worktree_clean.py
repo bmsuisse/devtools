@@ -432,6 +432,399 @@ def test_clean_worktrees_leaves_unmerged_worktree_alone(tmp_path) -> None:
     assert path.exists()
 
 
+# --- squash merges, --pushed, --dirty-older-than, --aggressive ---------------
+
+
+def _commit_in(path, name, content="x", message="wip"):
+    (path / name).write_text(content)
+    _git(["add", "."], cwd=path)
+    _git(["commit", "-q", "-m", message], cwd=path)
+
+
+def _squash_merge(repo, branch):
+    _git(["merge", "--squash", branch], cwd=repo)
+    _git(["commit", "-q", "-m", f"squash {branch}"], cwd=repo)
+
+
+def _age(path, days):
+    import os
+    import time
+
+    old = time.time() - days * 86400
+    for f in path.rglob("*"):
+        if ".git" not in f.relative_to(path).parts:
+            os.utime(f, (old, old))
+    return old
+
+
+def _clean(tmp_path, **kw):
+    clean_worktrees(
+        tmp_path,
+        remote="origin",
+        keep_dbs=True,
+        yes=kw.pop("yes", True),
+        pg_host="localhost",
+        pg_port=54322,
+        pg_user="tester",
+        **kw,
+    )
+
+
+def test_collect_worktrees_detects_a_squash_merged_branch(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "squashed")
+    _commit_in(path, "a.txt", "1", "first")
+    _commit_in(path, "b.txt", "2", "second")
+    _squash_merge(repo, "squashed")
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "squashed")
+
+    assert feature.merged_into == []  # not an ancestor
+    assert feature.squash_merged_into == ["main"]
+    assert feature.removable is True
+
+
+def test_collect_worktrees_detects_squash_merge_after_main_touched_the_same_file(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "squashed")
+    _commit_in(path, "README.md", "init\nfeature line\n", "feature")
+    _squash_merge(repo, "squashed")
+    _commit_in(repo, "README.md", "init\nfeature line\nlater\n", "later change on main")
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "squashed")
+
+    assert feature.squash_merged_into == ["main"]
+
+
+def test_collect_worktrees_detects_squash_merge_when_later_commits_conflict_with_it(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "squashed")
+    _commit_in(path, "README.md", "feature", "feature")
+    _squash_merge(repo, "squashed")
+    _commit_in(repo, "README.md", "rewritten later", "later change on main")  # merge-tree now conflicts
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "squashed")
+
+    assert feature.squash_merged_into == ["main"]
+
+
+def test_collect_worktrees_does_not_call_a_partly_squashed_branch_merged(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "partial")
+    _commit_in(path, "a.txt", "1", "first")
+    _squash_merge(repo, "partial")
+    _commit_in(path, "b.txt", "2", "after the squash")  # not in main
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "partial")
+
+    assert feature.squash_merged_into == []
+    assert feature.removable is False
+
+
+def test_clean_worktrees_removes_squash_merged_worktree(tmp_path, capsys) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "squashed")
+    _commit_in(path, "a.txt")
+    _squash_merge(repo, "squashed")
+
+    _clean(tmp_path)
+
+    assert not path.exists()
+    assert "squash-merged into main" in capsys.readouterr().out
+
+
+def _repo_with_origin(tmp_path):
+    repo = init_repo(tmp_path / "work" / "repo")
+    bare = tmp_path / "origin.git"
+    _git(["init", "-q", "--bare", str(bare)], cwd=tmp_path)
+    _git(["remote", "add", "origin", str(bare)], cwd=repo)
+    _git(["push", "-q", "origin", "main"], cwd=repo)
+    return repo
+
+
+def test_pushed_worktree_is_kept_by_default_and_removed_with_pushed(tmp_path) -> None:
+    repo = _repo_with_origin(tmp_path)
+    path = add_worktree(repo, "pushed-feature")
+    _commit_in(path, "a.txt")
+    _git(["push", "-q", "origin", "pushed-feature"], cwd=path)
+
+    _clean(tmp_path / "work")
+    assert path.exists()
+
+    _clean(tmp_path / "work", pushed=True)
+    assert not path.exists()
+
+
+def test_pushed_keeps_worktree_with_an_unpushed_commit(tmp_path) -> None:
+    repo = _repo_with_origin(tmp_path)
+    path = add_worktree(repo, "ahead")
+    _commit_in(path, "a.txt")
+    _git(["push", "-q", "origin", "ahead"], cwd=path)
+    _commit_in(path, "b.txt", "2", "unpushed")
+
+    _clean(tmp_path / "work", pushed=True)
+
+    assert path.exists()
+
+
+def test_pushed_without_any_remote_removes_nothing_unmerged(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "local-only")
+    _commit_in(path, "a.txt")
+
+    _clean(tmp_path, pushed=True)
+
+    assert path.exists()
+
+
+def test_dirty_worktree_is_kept_without_dirty_older_than(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "merged-dirty")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    _clean(tmp_path)
+
+    assert path.exists()
+
+
+def test_dirty_older_than_removes_a_stale_dirty_merged_worktree_but_not_a_fresh_one(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")  # an old HEAD commit is not recent activity
+    repo = init_repo(tmp_path / "repo")
+    stale = add_worktree(repo, "stale")
+    (stale / "scratch.txt").write_text("x")
+    (stale / "README.md").write_text("edited")
+    fresh = add_worktree(repo, "fresh")
+    (fresh / "scratch.txt").write_text("x")
+    _age(stale, 30)
+    _age(fresh, 1)
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert not stale.exists()
+    assert fresh.exists()
+
+
+def test_dirty_older_than_never_removes_a_dirty_worktree_with_unmerged_unpushed_commits(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "wip")
+    _commit_in(path, "a.txt")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    _clean(tmp_path, dirty_older_than=1, pushed=True)
+
+    assert path.exists()
+
+
+def test_dirty_older_than_does_not_remove_a_locked_worktree(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "locked-dirty")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+    _git(["worktree", "lock", str(path)], cwd=repo)
+
+    _clean(tmp_path, dirty_older_than=1)
+
+    assert path.exists()
+
+
+def test_aggressive_means_pushed_plus_a_default_dirty_age(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = _repo_with_origin(tmp_path)
+    path = add_worktree(repo, "pushed-and-dirty")
+    _commit_in(path, "a.txt")
+    _git(["push", "-q", "origin", "pushed-and-dirty"], cwd=path)
+    (path / "scratch.txt").write_text("x")
+    _age(path, 3)
+
+    _clean(tmp_path / "work", aggressive=True)
+    assert path.exists()  # edited 3 days ago, aggressive waits 14
+
+    _age(path, 20)
+    _clean(tmp_path / "work", aggressive=True)
+    assert not path.exists()
+
+
+def test_clean_worktrees_without_yes_warns_about_dirty_removals(tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "merged-dirty")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    _clean(tmp_path, yes=False, dirty_older_than=7)
+
+    out = capsys.readouterr().out
+    assert "discards their uncommitted changes" in out
+    assert path.exists()
+
+
+def test_a_recently_deleted_file_makes_a_dirty_worktree_fresh(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "deleted-today")
+    _age(path, 100)
+    (path / "README.md").unlink()  # nothing left to date, but the directory's mtime moved just now
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert path.exists()
+
+
+def test_an_edit_inside_a_dirty_submodule_makes_the_worktree_fresh(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    sub_repo = init_repo(tmp_path / "sub")
+    repo = init_repo(tmp_path / "repo")
+    add_submodule(repo, sub_repo)
+    path = add_worktree(repo, "with-sub")
+    _git(["-c", "protocol.file.allow=always", "submodule", "update", "--init"], cwd=path)
+    _age(path, 100)
+    (path / "vendor" / "sub" / "README.md").write_text("edited today")  # the submodule dir's own mtime stays old
+    import os
+    import time
+
+    old = time.time() - 100 * 86400
+    os.utime(path / "vendor" / "sub", (old, old))
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert path.exists()
+
+
+def test_a_reverted_squash_merge_is_not_called_merged(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "reverted")
+    _commit_in(path, "a.txt")
+    _squash_merge(repo, "reverted")
+    _git(["revert", "--no-edit", "HEAD"], cwd=repo)
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "reverted")
+
+    assert feature.squash_merged_into == []
+
+
+def test_a_reverted_squash_followed_by_conflicting_edits_is_not_called_merged(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "reverted")
+    (path / "a.txt").write_text("a")
+    (path / "README.md").write_text("feature")
+    _git(["add", "."], cwd=path)
+    _git(["commit", "-q", "-m", "feature"], cwd=path)
+    _squash_merge(repo, "reverted")
+    _git(["revert", "--no-edit", "HEAD"], cwd=repo)
+    _commit_in(repo, "README.md", "rewritten differently", "conflicting edit")  # a.txt is gone from main
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "reverted")
+
+    assert feature.squash_merged_into == []
+
+
+def test_a_recent_rename_makes_a_dirty_worktree_fresh(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "renamed-today")
+    _age(path, 100)
+    _git(["mv", "README.md", "RENAMED.md"], cwd=path)  # keeps the old mtime
+    import os
+    import time
+
+    old = time.time() - 100 * 86400
+    os.utime(path / "RENAMED.md", (old, old))  # the file itself looks old; the directory it left does not
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert path.exists()
+
+
+def test_a_worktree_switched_to_another_branch_during_the_db_prompt_is_kept(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo", pyproject="[tool.pgdevkit]\nname = 'ccmt'\n")
+    path = add_worktree(repo, "switched")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    def confirm_after_switching(host, port):
+        _git(["checkout", "-q", "-b", "other"], cwd=path)
+        return True
+
+    monkeypatch.setattr("bmsdna.devtools.worktree.testdb.confirm_remote_host", confirm_after_switching)
+    monkeypatch.setattr(
+        "bmsdna.devtools.worktree.testdb.drop_database", lambda *a, **k: subprocess.CompletedProcess([], 0)
+    )
+
+    clean_worktrees(
+        tmp_path,
+        remote="origin",
+        keep_dbs=False,
+        yes=True,
+        pg_host="localhost",
+        pg_port=54322,
+        pg_user="tester",
+        dirty_older_than=7,
+    )
+
+    assert path.exists()
+
+
+def test_a_dirty_worktree_edited_while_the_db_prompt_waited_is_kept(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo", pyproject="[tool.pgdevkit]\nname = 'ccmt'\n")
+    path = add_worktree(repo, "edited-meanwhile")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    def confirm_after_editing(host, port):
+        (path / "scratch.txt").write_text("edited while the prompt was open")
+        return True
+
+    monkeypatch.setattr("bmsdna.devtools.worktree.testdb.confirm_remote_host", confirm_after_editing)
+    monkeypatch.setattr(
+        "bmsdna.devtools.worktree.testdb.drop_database",
+        lambda *a, **k: subprocess.CompletedProcess([], 0),
+    )
+
+    clean_worktrees(
+        tmp_path,
+        remote="origin",
+        keep_dbs=False,
+        yes=True,
+        pg_host="localhost",
+        pg_port=54322,
+        pg_user="tester",
+        dirty_older_than=7,
+    )
+
+    assert path.exists()
+    assert (path / "scratch.txt").read_text() == "edited while the prompt was open"
+
+
+def test_clean_worktrees_with_yes_removes_each_worktree_before_examining_the_next(tmp_path, monkeypatch) -> None:
+    from bmsdna.devtools import worktree as wt_mod
+
+    repo = init_repo(tmp_path / "repo")
+    add_worktree(repo, "one")
+    add_worktree(repo, "two")
+    events: list[str] = []
+    real_iter, real_remove = wt_mod.iter_worktrees, wt_mod.remove_worktree
+
+    def spying_iter(*args, **kwargs):
+        for wt in real_iter(*args, **kwargs):
+            events.append(f"examined {wt.branch}")
+            yield wt
+
+    def spying_remove(wt, **kwargs):
+        events.append(f"removed {wt.branch}")
+        return real_remove(wt, **kwargs)
+
+    monkeypatch.setattr(wt_mod, "iter_worktrees", spying_iter)
+    monkeypatch.setattr(wt_mod, "remove_worktree", spying_remove)
+
+    _clean(tmp_path)
+
+    assert events == ["examined main", "examined one", "removed one", "examined two", "removed two"]
+
+
 def test_clean_worktrees_reports_nothing_to_do_when_no_repos(tmp_path, capsys) -> None:
     clean_worktrees(
         tmp_path, remote="origin", keep_dbs=False, yes=True, pg_host="localhost", pg_port=54322, pg_user="tester"

@@ -213,7 +213,7 @@ copies an env file in (auto-detects `.local_env` then `.env`), and runs
 
 `bdt cleanup caches`, `bdt cleanup stale-envs [root]` and `bdt cleanup inspect [root]` (all `--json`-capable) are
 read-only overviews of caches, stale `node_modules`/`.venv`/Rust `target`/.NET `bin`+`obj` and every worktree with
-a `safe` / `review` verdict. They are the scan step of the `dev-cleanup` skill, next to `bdt cleanup worktrees`.
+a `safe` / `review` verdict. They are the scan step of the `dev-cleanup` skill, next to `bdt cleanup worktrees`. `bdt cleanup worktrees` detects squash-merged branches too; `--pushed`, `--dirty-older-than DAYS` (discards uncommitted changes) and `--aggressive` (both, 14 days) widen it, and `--yes` removes each worktree as soon as it is examined.
 `bdt cleanup caches --clean [--older-than-days N] [--only ID ...] [--yes]` then empties the `low`-risk caches (or the
 named ids) itself; without `--yes` it only lists the steps. `--older-than-days` (alias `--fewer-days`) uses the tool's
 own age option or file dates (bun, uv, pip, ...) and skips caches that cannot be cut by age safely. A missing CLI

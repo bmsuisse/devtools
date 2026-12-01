@@ -776,7 +776,7 @@ configured, or with `--local`, it lists the clones under the work dir instead (t
 ## `bdt cleanup worktrees` / `bdt cleanup orphaned-dbs` / `bdt cleanup db` / `bdt cleanup worktree`
 
 ```bash
-bdt cleanup worktrees [root] [--remote origin] [--keep-dbs] [--yes]
+bdt cleanup worktrees [root] [--remote origin] [--keep-dbs] [--pushed] [--dirty-older-than DAYS] [--aggressive] [--yes]
 bdt cleanup orphaned-dbs [root] [--include-caution] [--yes]
 bdt cleanup db [path] [--confirm]
 bdt cleanup worktree [path] [--keep-db] [--confirm]
@@ -793,6 +793,22 @@ no matching *live* git worktree, regardless of whether that worktree was
 ever merged anywhere. Like `bdt issue delete`, neither command has an
 interactive prompt — both only ever *print* what they would remove/drop;
 pass `--yes` to actually do it.
+
+`bdt cleanup worktrees` also recognises **squash / rebase merges**, where the branch's commits never become
+ancestors of `main`: a worktree counts as merged when merging its branch into the target would change nothing, or
+when its whole diff, squashed, has the same patch-id as a commit on the target (no network needed; run
+`git fetch` first so `<remote>/main` is current). Three flags widen what is removed:
+
+- `--pushed` — also remove worktrees whose commits are all pushed to `--remote`, merged or not (the local branch
+  stays, so nothing is lost).
+- `--dirty-older-than DAYS` — also remove a *dirty* worktree whose latest edit (newest modified / untracked file, or
+  its HEAD commit) is at least that old. **This discards its uncommitted changes.** It only lifts the "dirty"
+  blocker: the worktree still has to be merged (or, with `--pushed`, pushed).
+- `--aggressive` — `--pushed` plus `--dirty-older-than 14` (an explicit `--dirty-older-than` wins).
+
+The main checkout, `main`/`test`/`dev` and locked worktrees are never removed. With `--yes` every worktree is
+removed (and its DBs dropped) as soon as it is examined rather than after the whole scan, so an interrupted run
+keeps what it already cleaned; the remote-DB-host confirmation is asked before the first DB drop.
 
 `bdt cleanup db` / `bdt cleanup worktree` instead target one specific,
 still-live worktree — `path` defaults to `.`, so both are meant to be run

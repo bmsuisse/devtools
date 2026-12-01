@@ -2530,16 +2530,40 @@ def cleanup_worktrees(
         False, "--keep-dbs", help="Don't drop a removed worktree's pgdevkit test DB(s) along with it"
     ),
     yes: bool = typer.Option(False, "--yes", help="Actually remove; without this, only prints what would be removed"),
+    pushed: bool = typer.Option(
+        False,
+        "--pushed",
+        help="Also remove worktrees whose commits are all pushed to --remote, merged or not (their branch stays)",
+    ),
+    dirty_older_than: float | None = typer.Option(
+        None,
+        "--dirty-older-than",
+        min=0,
+        help="Also remove a DIRTY worktree (merged / with --pushed also pushed) whose latest edit is at least this many days old; its uncommitted changes are discarded",
+    ),
+    aggressive: bool = typer.Option(
+        False,
+        "--aggressive",
+        help=f"--pushed plus --dirty-older-than {worktree_mod.AGGRESSIVE_DIRTY_DAYS:g} (an explicit --dirty-older-than wins)",
+    ),
     pg_host: str = _PG_HOST_OPTION,
     pg_port: int = _PG_PORT_OPTION,
     pg_user: str | None = _PG_USER_OPTION,
 ) -> None:
-    """Find and remove git worktrees fully merged into main/test/dev (and their pgdevkit test DB(s)), across every repo under root."""
+    """Find and remove git worktrees merged into main/test/dev (and their pgdevkit test DB(s)), across every repo under root.
+
+    Merged includes squash / rebase merges, whose commits are not ancestors of main (detected by content). Never
+    touches the main checkout, main/test/dev branches or locked worktrees. A dirty worktree stays unless
+    --dirty-older-than lets it go.
+    """
     worktree_mod.clean_worktrees(
         root,
         remote=remote,
         keep_dbs=keep_dbs,
         yes=yes,
+        pushed=pushed,
+        dirty_older_than=dirty_older_than,
+        aggressive=aggressive,
         pg_host=pg_host,
         pg_port=pg_port,
         pg_user=pg_user or pgdevkit_constants.USER,

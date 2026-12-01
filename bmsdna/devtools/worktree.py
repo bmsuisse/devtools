@@ -19,6 +19,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -302,6 +304,136 @@ def _is_dirty(worktree_path: Path) -> bool:
     return bool(result.stdout.strip())
 
 
+_SQUASH_ENV = {
+    # `git commit-tree` insists on an identity even though the commit is thrown away right after
+    "GIT_AUTHOR_NAME": "bdt",
+    "GIT_AUTHOR_EMAIL": "bdt@localhost",
+    "GIT_COMMITTER_NAME": "bdt",
+    "GIT_COMMITTER_EMAIL": "bdt@localhost",
+}
+
+
+def _git_stdout(repo: Path, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, **env} if env else None,
+    )
+    return result.returncode, result.stdout.strip()
+
+
+def _is_squash_merged(repo: Path, head: str, ref: str) -> bool:
+    """Whether `head`'s changes already live in `ref` although `head` is not an ancestor of it -- what a squash
+    (or rebase) merge of a PR leaves behind: the branch's commits are never reachable from the target.
+
+    Two checks:
+    1. Merging `head` into `ref` cleanly yields exactly `ref`'s own tree, i.e. the branch adds nothing.
+       Survives later commits on `ref` that touch the same files.
+    2. The branch's whole diff, squashed into one commit, has the same patch-id as some commit on `ref`
+       (`git cherry`). Survives later commits on `ref` that touch the same *lines*, where 1. conflicts -- but
+       only when the merge conflicts: a merge that goes through cleanly yet changes `ref`'s tree means the
+       branch's changes are NOT (any longer) in `ref`, e.g. the squash merge was reverted, so a patch-id
+       match is then just history.
+    """
+    code, base = _git_stdout(repo, ["merge-base", ref, head])
+    if code != 0 or not base:
+        return False
+    # --write-tree needs git >= 2.38; on older git it fails with a usage error and we fall through to 2.
+    code, out = _git_stdout(repo, ["merge-tree", "--write-tree", ref, head])
+    if code == 0 and out:
+        _, ref_tree = _git_stdout(repo, ["rev-parse", f"{ref}^{{tree}}"])
+        return out.splitlines()[0] == ref_tree
+    code, squashed = _git_stdout(
+        repo, ["commit-tree", f"{head}^{{tree}}", "-p", base, "-m", "squashed"], env=_SQUASH_ENV
+    )
+    if code != 0 or not squashed:
+        return False
+    code, cherry = _git_stdout(repo, ["cherry", ref, squashed])
+    # A patch-id match is history: also (the merge conflicts, or git is too old for --write-tree) every file the
+    # branch added / changed / deleted must still look that way in `ref`, so a squash that was reverted and
+    # then followed by conflicting edits is not taken for merged.
+    return code == 0 and cherry.startswith("-") and _branch_changes_still_in(repo, base, head, ref)
+
+
+def _changed_paths(repo: Path, a: str, b: str) -> dict[str, str] | None:
+    code, out = _git_stdout(repo, ["diff", "--name-status", "--no-renames", "-z", a, b])
+    if code != 0:
+        return None
+    fields = out.split("\0")
+    return {path: status[:1] for status, path in zip(fields[::2], fields[1::2], strict=False) if status}
+
+
+def _branch_changes_still_in(repo: Path, base: str, head: str, ref: str) -> bool:
+    mine, theirs = _changed_paths(repo, base, head), _changed_paths(repo, base, ref)
+    if mine is None or theirs is None:
+        return False
+    return all(theirs.get(path) == status for path, status in mine.items())
+
+
+def _is_fully_pushed(repo: Path, head: str, remote: str) -> bool:
+    """Every commit reachable from `head` is on some `<remote>` branch. A failed probe reads as "not pushed"."""
+    if not head:
+        return False
+    code, out = _git_stdout(repo, ["rev-list", "--count", head, "--not", f"--remotes={remote}"])
+    return code == 0 and out == "0"
+
+
+def _path_time(target: Path, worktree_path: Path) -> float | None:
+    """When a path listed by `git status` was last touched: its mtime; a dirty submodule's own last edit (editing a
+    file inside it leaves the directory's mtime alone); for a path that is gone, the mtime of its nearest existing
+    parent directory (which moved when the path went). None when that cannot be told."""
+    try:
+        mtime = target.lstat().st_mtime
+    except OSError:
+        parent = target.parent
+        while parent != worktree_path and not parent.exists():
+            parent = parent.parent
+        try:
+            return parent.stat().st_mtime
+        except OSError:
+            return None
+    if target.is_dir() and not target.is_symlink() and (target / ".git").exists():
+        return _last_edit(target, "HEAD")
+    return mtime
+
+
+def _last_edit(worktree_path: Path, head: str) -> float | None:
+    """Unix time of the newest sign of work in a dirty worktree: the latest mtime among its modified / untracked
+    files, or its HEAD commit if that is newer. A deleted file is dated by the mtime of its nearest existing
+    parent directory (which moved when the file went); a dirty submodule by its own last edit, since editing a
+    file inside it leaves the directory's mtime alone. None when something could not be dated -- callers must
+    then treat the worktree as "just edited"."""
+    result = _run_capture(["git", "-C", str(worktree_path), "status", "--porcelain", "-z", "--untracked-files=all"])
+    if result.returncode != 0:
+        return None
+    times: list[float] = []
+    entries = result.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        targets = [worktree_path / entry[3:]]
+        if entry[0] in "RC" or entry[1] in "RC":
+            # a rename / copy is followed by its original path as a separate field; a moved file keeps its old
+            # mtime, so the directory it left counts as activity too
+            targets.append(worktree_path / entries[i])
+            i += 1
+        for target in targets:
+            mtime = _path_time(target, worktree_path)
+            if mtime is None:
+                return None
+            times.append(mtime)
+    if head:
+        code, out = _git_stdout(worktree_path, ["log", "-1", "--format=%ct", head])
+        if code == 0 and out.isdigit():
+            times.append(float(out))
+    return max(times) if times else None
+
+
 @dataclass
 class Worktree:
     repo: Path
@@ -312,30 +444,75 @@ class Worktree:
     locked: bool
     dirty: bool = False
     merged_into: list[str] = field(default_factory=list)
+    # merged by squash / rebase: not an ancestor of the ref, but its changes are in it (see _is_squash_merged)
+    squash_merged_into: list[str] = field(default_factory=list)
+    fully_pushed: bool = False
+    last_edit: float | None = None  # only looked up for a dirty worktree
     db_names: frozenset[str] = frozenset()
 
     @property
+    def is_merged(self) -> bool:
+        return bool(self.merged_into or self.squash_merged_into)
+
+    def assess(
+        self, *, pushed: bool = False, dirty_older_than_days: float | None = None, now: float | None = None
+    ) -> tuple[list[str], list[str]]:
+        """(why this worktree may be removed, why it must stay). It is removable when the first list is non-empty
+        and the second empty.
+
+        A worktree needs a *reason* -- merged, or (with `pushed`) fully pushed -- and no *blocker*. A dirty
+        worktree is only not-a-blocker with `dirty_older_than_days`, and then only when its last edit is that old;
+        removing it throws the uncommitted changes away.
+        """
+        reasons: list[str] = []
+        blockers: list[str] = []
+        if self.is_main or self.branch in PROTECTED_BRANCHES:
+            return reasons, ["main checkout or protected branch"]
+        if self.locked:
+            blockers.append("locked")
+        if self.merged_into:
+            reasons.append(f"merged into {', '.join(self.merged_into)}")
+        elif self.squash_merged_into:
+            reasons.append(f"squash-merged into {self.squash_merged_into[0]}")
+        if pushed and self.fully_pushed:
+            reasons.append("fully pushed")
+        if not reasons:
+            blockers.append("not merged into main/test/dev" + (", not fully pushed" if pushed else ""))
+        if self.dirty:
+            if dirty_older_than_days is None:
+                blockers.append("dirty")
+            else:
+                age_days = ((now if now is not None else time.time()) - (self.last_edit or time.time())) / 86400
+                if age_days >= dirty_older_than_days:
+                    reasons.append(f"dirty, last edit {age_days:.0f} days ago")
+                else:
+                    blockers.append(f"dirty, last edit {age_days:.1f} days ago (< {dirty_older_than_days:g})")
+        return reasons, blockers
+
+    @property
     def removable(self) -> bool:
-        if self.is_main or self.locked or self.dirty:
-            return False
-        if self.branch in PROTECTED_BRANCHES:
-            return False
-        return bool(self.merged_into)
+        reasons, blockers = self.assess()
+        return bool(reasons) and not blockers
 
 
 def collect_worktrees(repo: Path, remote: str) -> list[Worktree]:
-    """List every worktree of `repo`, each annotated with which of
+    return list(iter_worktrees(repo, remote))
+
+
+def iter_worktrees(repo: Path, remote: str) -> Iterator[Worktree]:
+    """Yield every worktree of `repo` one at a time (each one's checks run when it is asked for, so a caller can
+    act on a worktree while the rest are still unexamined), each annotated with which of
     `<remote>/main`, `<remote>/test`, `<remote>/dev` (falling back to local
-    `main`/`test`/`dev` if no such remote refs exist) its HEAD is merged into, and which pgdevkit
-    test DB name(s) it's expected to own."""
+    `main`/`test`/`dev` if no such remote refs exist) its HEAD is merged into -- by ancestry, or failing that
+    by squash/rebase (`squash_merged_into`) -- whether all its commits are pushed to `remote`, when a dirty
+    worktree was last edited, and which pgdevkit test DB name(s) it's expected to own."""
     entries = _parse_worktree_list(repo)
     if not entries:
-        return []
+        return
 
     candidate_refs = [f"{remote}/main", f"{remote}/test", f"{remote}/dev", "main", "test", "dev"]
     existing_refs = [r for r in candidate_refs if _ref_exists(repo, r)]
 
-    worktrees: list[Worktree] = []
     for i, e in enumerate(entries):
         if e.get("bare"):
             continue
@@ -359,22 +536,29 @@ def collect_worktrees(repo: Path, remote: str) -> list[Worktree]:
         )
         if not wt.is_main and path.exists():
             wt.dirty = _is_dirty(path)
+            if wt.dirty:
+                wt.last_edit = _last_edit(path, head)
         if head:
             for ref in existing_refs:
                 if _is_ancestor(repo, head, ref):
                     wt.merged_into.append(ref)
-        worktrees.append(wt)
-    return worktrees
+            skip_protected = wt.is_main or branch in PROTECTED_BRANCHES
+            if not wt.merged_into and not skip_protected:
+                wt.squash_merged_into = [r for r in existing_refs if _is_squash_merged(repo, head, r)][:1]
+            if not skip_protected:
+                wt.fully_pushed = _is_fully_pushed(repo, head, remote)
+        yield wt
 
 
 # --- `bdt cleanup worktrees` ---------------------------------------------
 
 
 def remove_worktree(
-    wt: Worktree, *, drop_dbs: bool, pg_host: str, pg_port: int, pg_user: str
+    wt: Worktree, *, drop_dbs: bool, pg_host: str, pg_port: int, pg_user: str, force: bool = False
 ) -> tuple[subprocess.CompletedProcess, list[tuple[str, bool]]]:
     """Remove a worktree, retrying with --force if git blocks it solely
-    because the worktree contains submodules.
+    because the worktree contains submodules. `force` removes it with --force right away, discarding
+    uncommitted changes: only for a dirty worktree the caller was explicitly told to throw away.
 
     Git unconditionally refuses `worktree remove` on any worktree that has
     submodules ("fatal: working trees containing submodules cannot be moved
@@ -386,7 +570,9 @@ def remove_worktree(
     Returns the git result plus a (db_name, dropped_ok) list for any
     associated Postgres test DBs dropped along with it.
     """
-    result = _run_capture(["git", "-C", str(wt.repo), "worktree", "remove", str(wt.path)])
+    result = _run_capture(
+        ["git", "-C", str(wt.repo), "worktree", "remove", *(["--force"] if force else []), str(wt.path)]
+    )
     if result.returncode != 0 and "submodules cannot be moved or removed" in result.stderr:
         result = _run_capture(["git", "-C", str(wt.repo), "worktree", "remove", "--force", str(wt.path)])
     db_results: list[tuple[str, bool]] = []
@@ -397,79 +583,129 @@ def remove_worktree(
     return result, db_results
 
 
+AGGRESSIVE_DIRTY_DAYS = 14.0
+
+
 def clean_worktrees(
-    root: Path, *, remote: str, keep_dbs: bool, yes: bool, pg_host: str, pg_port: int, pg_user: str
+    root: Path,
+    *,
+    remote: str,
+    keep_dbs: bool,
+    yes: bool,
+    pg_host: str,
+    pg_port: int,
+    pg_user: str,
+    pushed: bool = False,
+    dirty_older_than: float | None = None,
+    aggressive: bool = False,
 ) -> None:
     """Find every worktree merged into `<remote>/main`/`<remote>/test`/`<remote>/dev`
-    (or local main/test/dev) across every repo found under `root`, and remove them
-    (and, unless `keep_dbs`, their pgdevkit test DB(s)) -- but only when
+    (or local main/test/dev) -- by ancestry or by squash/rebase -- across every repo found under `root`, and
+    remove them (and, unless `keep_dbs`, their pgdevkit test DB(s)) -- but only when
     `yes` is set. Without it, this just prints what would be removed, same
     as `bdt issue delete` requiring an explicit `--yes` rather than an
-    interactive prompt (bdt is also invoked by AI-agent callers)."""
+    interactive prompt (bdt is also invoked by AI-agent callers).
+
+    `pushed` also offers worktrees whose commits are all pushed to `remote`, merged or not.
+    `dirty_older_than` (days) lifts the dirty blocker for a worktree whose last edit is that old: its
+    uncommitted changes are discarded. `aggressive` = `pushed` plus a `dirty_older_than` of
+    AGGRESSIVE_DIRTY_DAYS unless one is given. A worktree always needs a reason (merged, or pushed
+    with `pushed`) -- a dirty, unmerged, unpushed one is never removed. Locked worktrees, the main checkout
+    and protected branches are never removed."""
+    if aggressive:
+        pushed = True
+        if dirty_older_than is None:
+            dirty_older_than = AGGRESSIVE_DIRTY_DAYS
     root = root.resolve()
     repos = find_repos(root)
     if not repos:
         print(f"No git repositories found under {root}.")
         return
 
-    by_repo = {repo: collect_worktrees(repo, remote) for repo in sorted(repos)}
-
-    candidates: list[Worktree] = []
+    scope = f"merged into {remote}/main, {remote}/test or {remote}/dev" + (", or fully pushed" if pushed else "")
+    candidates: list[tuple[Worktree, list[str]]] = []
     skipped_notes: list[str] = []
-    for worktrees in by_repo.values():
-        for wt in worktrees:
+    removed = 0
+    db_host_ok: bool | None = None  # asked at most once, and only when a removal would actually drop a DB
+    if yes:
+        print(f"Removing worktrees ({scope}) as they are found:")
+
+    for repo in sorted(repos):
+        removed_in_repo = False
+        for wt in iter_worktrees(repo, remote):
             if wt.is_main or wt.branch in PROTECTED_BRANCHES:
                 continue
-            if wt.removable:
-                candidates.append(wt)
+            reasons, blockers = wt.assess(pushed=pushed, dirty_older_than_days=dirty_older_than)
+            if blockers or not reasons:
+                if blockers:
+                    skipped_notes.append(f"  skip {wt.path} ({', '.join(blockers)})")
                 continue
-            reason = []
+            drops_dbs = not keep_dbs and bool(wt.db_names)
+            note = f"(repo: {wt.repo}, branch: {wt.branch}; {'; '.join(reasons)}" + (
+                f", dbs: {', '.join(sorted(wt.db_names))})" if drops_dbs else ")"
+            )
+            if not yes:
+                candidates.append((wt, reasons))
+                continue
+            if drops_dbs:
+                if db_host_ok is None:
+                    db_host_ok = testdb.confirm_remote_host(pg_host, pg_port)
+                if not db_host_ok:
+                    print("Aborted: database host not confirmed.")
+                    _prune_worktrees(repo if removed_in_repo else None)
+                    return
             if wt.dirty:
-                reason.append("dirty")
-            if wt.locked:
-                reason.append("locked")
-            if not wt.merged_into:
-                reason.append("not merged into main/test/dev")
-            if reason:
-                skipped_notes.append(f"  skip {wt.path} ({', '.join(reason)})")
+                # a dirty worktree is removed with --force: look again right before, since it may have been
+                # edited or switched to another branch since it was assessed (the DB-host prompt above can
+                # wait indefinitely)
+                now_entry = next((e for e in _parse_worktree_list(repo) if Path(e["path"]) == wt.path), None)
+                if now_entry is None or now_entry.get("branch") != wt.branch or now_entry.get("head") != wt.head:
+                    skipped_notes.append(f"  skip {wt.path} (changed meanwhile)")
+                    continue
+                wt.dirty = _is_dirty(wt.path)
+                wt.last_edit = _last_edit(wt.path, wt.head) if wt.dirty else None
+                reasons, blockers = wt.assess(pushed=pushed, dirty_older_than_days=dirty_older_than)
+                if blockers or not reasons:
+                    skipped_notes.append(f"  skip {wt.path} ({', '.join(blockers) or 'changed meanwhile'})")
+                    continue
+            result, db_results = remove_worktree(
+                wt, drop_dbs=not keep_dbs, pg_host=pg_host, pg_port=pg_port, pg_user=pg_user, force=wt.dirty
+            )
+            if result.returncode == 0:
+                removed += 1
+                removed_in_repo = True
+                print(f"removed {wt.path}  {note}", flush=True)
+            else:
+                print(f"FAILED to remove {wt.path}: {result.stderr.strip()}", flush=True)
+            for db, ok in db_results:
+                print(f"  {'dropped' if ok else 'FAILED to drop'} db {db}", flush=True)
+        if removed_in_repo:
+            _prune_worktrees(repo)
 
     if skipped_notes:
-        print("Not offered for removal:")
+        print("\nNot offered for removal:" if yes else "Not offered for removal:")
         print("\n".join(skipped_notes))
         print()
 
+    if yes:
+        print(f"Removed {removed} worktree(s)." if removed else f"No worktrees are {scope}. Nothing to do.")
+        return
+
     if not candidates:
-        print("No worktrees are fully merged into main/test/dev. Nothing to do.")
+        print(f"No worktrees are {scope}. Nothing to do.")
         return
 
-    print(f"Worktrees merged into {remote}/main, {remote}/test or {remote}/dev (removable):")
-    for wt in candidates:
+    print(f"Removable worktrees ({scope}):")
+    for wt, reasons in candidates:
         db_note = f", dbs: {', '.join(sorted(wt.db_names))}" if wt.db_names and not keep_dbs else ""
-        print(f"  {wt.path}  (repo: {wt.repo}, branch: {wt.branch}{db_note})")
+        print(f"  {wt.path}  (repo: {wt.repo}, branch: {wt.branch}; {'; '.join(reasons)}{db_note})")
+    if any(wt.dirty for wt, _ in candidates):
+        print("\nWARNING: some of these are dirty; removing them discards their uncommitted changes.")
+    print("\nPass --yes to remove the above (each one is removed as soon as it is found).")
 
-    if not yes:
-        print("\nPass --yes to remove the above.")
-        return
 
-    drop_dbs = not keep_dbs and any(wt.db_names for wt in candidates)
-    if drop_dbs and not testdb.confirm_remote_host(pg_host, pg_port):
-        print("Aborted: database host not confirmed.")
-        return
-
-    touched_repos: set[Path] = set()
-    for wt in candidates:
-        result, db_results = remove_worktree(
-            wt, drop_dbs=not keep_dbs, pg_host=pg_host, pg_port=pg_port, pg_user=pg_user
-        )
-        if result.returncode == 0:
-            print(f"removed {wt.path}")
-        else:
-            print(f"FAILED to remove {wt.path}: {result.stderr.strip()}")
-        for db, ok in db_results:
-            print(f"  {'dropped' if ok else 'FAILED to drop'} db {db}")
-        touched_repos.add(wt.repo)
-
-    for repo in touched_repos:
+def _prune_worktrees(repo: Path | None) -> None:
+    if repo is not None:
         _run_capture(["git", "-C", str(repo), "worktree", "prune"])
 
 
