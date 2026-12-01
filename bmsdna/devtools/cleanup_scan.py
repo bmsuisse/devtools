@@ -473,10 +473,8 @@ def _exclusive(lock: Path | None) -> Generator[bool]:
         os.close(fd)  # drops the lock
 
 
-# the link scan does not look into these: caches and tool dirs, never a project
-_LINK_SCAN_SKIP = frozenset(
-    {".git", "target", ".cache", ".npm", ".cargo", ".rustup", ".nuget", ".gradle", ".bun", "Library"}
-)
+# the link scan does not look into these tool / cache dirs of the scanned root (never a project)
+_LINK_SCAN_SKIP = frozenset({".cache", ".npm", ".cargo", ".rustup", ".nuget", ".gradle", ".bun", "Library/Caches"})
 
 
 def _env_dirs(root: Path) -> Iterator[tuple[str, Path]]:
@@ -490,9 +488,21 @@ def _env_dirs(root: Path) -> Iterator[tuple[str, Path]]:
         for d in dirs:
             if d == "node_modules":
                 yield "node_modules", Path(dp, d)
-            elif d not in _LINK_SCAN_SKIP:
+            elif d == ".git" or (d == "target" and "Cargo.toml" in files):
+                continue
+            elif Path(dp, d).relative_to(root).as_posix() not in _LINK_SCAN_SKIP:
                 keep.append(d)
         dirs[:] = keep
+
+
+def _site_packages(venv: Path) -> list[Path]:
+    """site-packages dirs of a venv; an unreadable `lib` raises instead of looking empty."""
+    found = []
+    for lib in (venv / "lib", venv / "Lib"):
+        if lib.is_dir():
+            found += [p / "site-packages" for p in lib.iterdir() if p.name.startswith("python")]
+            found.append(lib / "site-packages")
+    return [p for p in found if p.is_dir()]
 
 
 def find_bun_links(cache: Path, root: Path) -> set[Path]:
@@ -544,7 +554,7 @@ def find_uv_links(archive_dir: Path, root: Path) -> set[Path]:
     for kind, venv in _env_dirs(root):
         if kind != "venv":
             continue
-        for site in [*venv.glob("lib/python*/site-packages"), *venv.glob("Lib/site-packages")]:
+        for site in _site_packages(venv):
             for dp, _, files in os.walk(site, onerror=unreadable):
                 for name in files:
                     link = Path(dp, name)

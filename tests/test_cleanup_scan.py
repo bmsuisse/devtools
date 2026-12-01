@@ -878,3 +878,40 @@ def test_uv_age_prune_deletes_nothing_when_a_venv_cannot_be_read(home, monkeypat
 
     assert result.status == "failed"
     assert (archive / "linked/pkg/blob").exists() and (archive / "free/pkg/blob").exists()
+
+
+def test_link_scan_covers_projects_under_library_or_target_but_not_tool_caches(home) -> None:
+    cache = home / ".bun/install/cache"
+    for name in ["proj", "lib", "tgt", "toolcache", "rust"]:
+        _fill(cache / f"{name}@1.0.0@@@1", 1)
+
+    def project(rel: str, name: str) -> None:
+        nm = home / rel / "node_modules/pkg"
+        nm.mkdir(parents=True)
+        (nm / "package.json").symlink_to(cache / f"{name}@1.0.0@@@1/blob")
+
+    project("Library/Projects/app", "proj")  # `Library` is only skipped for Library/Caches
+    project("work/target/app", "tgt")  # a `target` dir without a Cargo.toml next to it is a normal dir
+    project("Library/Caches/tool", "toolcache")
+    project("work/rust/target/pkgs", "rust")
+    (home / "work/rust/Cargo.toml").write_text("")
+
+    assert {p.name for p in cleanup_scan.find_bun_links(cache, home)} == {"proj@1.0.0@@@1", "tgt@1.0.0@@@1"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_uv_age_prune_deletes_nothing_when_a_venv_lib_dir_cannot_be_listed(home, monkeypatch) -> None:
+    monkeypatch.setenv("PATH", "")
+    archive = _uv_cache_with_two_old_archives(home)
+    venv = home / "work/app/.venv"
+    (venv / "lib/python3.14/site-packages").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (plan,) = cleanup_scan.plan_clean(_rows(home), only=None, older_than_days=30, home=home)
+    (venv / "lib").chmod(0o111)  # traversable but not listable
+    try:
+        result = cleanup_scan.run_clean(plan, home, execute=True)
+    finally:
+        (venv / "lib").chmod(0o755)
+
+    assert result.status == "failed"
+    assert (archive / "linked/pkg/blob").exists() and (archive / "free/pkg/blob").exists()

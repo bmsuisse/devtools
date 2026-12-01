@@ -840,7 +840,9 @@ use is just re-downloaded):
   it from a plain shell). Lock files, source trees and git checkouts are never cut by date, and `uv cache prune` is not
   run (it ignores the cutoff).
 - The link scan only covers `$HOME`: a symlink-mode project elsewhere (another drive) is not seen and would need a
-  `bun install` / `uv sync` again. If a `node_modules` or venv under `$HOME` cannot be read, nothing is deleted.
+  `bun install` / `uv sync` again. It skips tool dirs (`~/.cache`, `~/.npm`, `~/.cargo`, `~/.bun`, `~/Library/Caches`, ...)
+  and silently passes over unreadable directories; if a `node_modules` or venv it does find cannot be read completely,
+  nothing is deleted.
 - pip, sccache, `~/Library/Logs`, app caches: files by date. Xcode DerivedData: whole project entries by their newest file.
 - npm, pnpm, cargo, NuGet, gradle, Playwright have no age option and cutting them by file date breaks in-use entries, so
   they are skipped.
