@@ -2650,17 +2650,38 @@ def _echo_json(payload: object) -> None:
 
 @cleanup_app.command("caches")
 def cleanup_caches(
-    min_mb: float = typer.Option(50, "--min-mb", help="Hide rows smaller than this"),
+    min_mb: float = typer.Option(50, "--min-mb", help="Hide rows smaller than this (--clean only touches shown rows)"),
     as_json: bool = _AS_JSON_OPTION,
+    clean: bool = typer.Option(
+        False, "--clean", help="Clean the listed caches: the `low`-risk rows, or those named with --only"
+    ),
+    older_than_days: int | None = typer.Option(
+        None,
+        "--older-than-days",
+        "--fewer-days",
+        min=0,
+        help="With --clean: only remove what is older than this many days (tool's own option, else file dates; "
+        "caches that cannot be cut by age safely are skipped)",
+    ),
+    only: list[str] = typer.Option(
+        None, "--only", help="With --clean: only these row ids (repeatable); allows medium risk"
+    ),
+    yes: bool = typer.Option(False, "--yes", help="With --clean: actually delete; without it only list the steps"),
 ) -> None:
-    """Read-only: sizes of package-manager, container and app caches, each with its clean command and risk.
+    """Sizes of package-manager, container and app caches, each with its clean command and risk; `--clean` empties them.
 
     Covers podman/docker, uv/npm/bun/pnpm/pip, cargo/sccache/rustup, NuGet, gradle, HuggingFace, Playwright,
-    Homebrew, Xcode and ~/Library/Caches. Deletes nothing: run the clean command of the rows the user picked.
+    Homebrew, Xcode and ~/Library/Caches. Without --clean nothing is deleted. `--clean` lists the steps and deletes
+    only with --yes. Rustup toolchains, HuggingFace models and Trash are never cleaned automatically.
     """
+    if (older_than_days is not None or only or yes) and not clean:
+        raise typer.BadParameter("--older-than-days / --only / --yes only make sense with --clean")
     home = Path.home()
     free_gb = round(shutil.disk_usage(home).free / 2**30, 1)
     rows = cleanup_scan_mod.scan_caches(home, min_mb)
+    if clean:
+        _clean_caches(home, rows, only or None, older_than_days, yes, free_gb, as_json)
+        return
     if as_json:
         _echo_json({"free_gb": free_gb, "rows": [asdict(r) for r in rows]})
         return
@@ -2673,6 +2694,47 @@ def cleanup_caches(
     typer.echo(
         "\nNot covered here: git worktrees -> `bdt cleanup inspect`; stale node_modules/target/obj -> `bdt cleanup stale-envs`"
     )
+
+
+def _clean_caches(
+    home: Path,
+    rows: list[cleanup_scan_mod.CacheRow],
+    only: list[str] | None,
+    older_than_days: int | None,
+    yes: bool,
+    free_gb: float,
+    as_json: bool,
+) -> None:
+    unknown = sorted(set(only or []) - {r.id for r in rows})
+    if unknown:
+        raise typer.BadParameter(f"--only: no such cache row (or below --min-mb): {', '.join(unknown)}")
+    plans = cleanup_scan_mod.plan_clean(rows, only, older_than_days, home)
+    results = [cleanup_scan_mod.run_clean(p, home, execute=yes) for p in plans]
+    free_after = round(shutil.disk_usage(home).free / 2**30, 1)
+    if as_json:
+        _echo_json(
+            {
+                "dry_run": not yes,
+                "free_gb": free_gb,
+                "free_gb_after": free_after,
+                "results": [asdict(r) for r in results],
+            }
+        )
+    else:
+        age = f" older than {older_than_days} days" if older_than_days is not None else ""
+        typer.echo(f"{'Cleaning' if yes else 'Would clean'} caches{age}   (free disk: {free_gb:.1f} GB)\n")
+        for r in results:
+            typer.echo(
+                f"{r.size_mb_before / 1024:6.1f} GB  {r.id:<22} {r.status}" + (f": {r.detail}" if r.detail else "")
+            )
+            for step in r.steps:
+                typer.echo(f"{'':9}  {'':<22} {step}")
+        if yes:
+            typer.echo(f"\nFree disk: {free_gb:.1f} GB -> {free_after:.1f} GB")
+        else:
+            typer.echo("\nNothing deleted; re-run with --yes to run these steps")
+    if any(r.status == "failed" for r in results):
+        raise typer.Exit(1)
 
 
 @cleanup_app.command("stale-envs")

@@ -829,17 +829,46 @@ requires typing `yes` at an interactive prompt whenever `--pg-host` isn't
 database on a shared/remote Postgres instance without a human confirming it
 directly.
 
-### Read-only disk-usage reports
+### Disk-usage reports
 
 ```bash
 bdt cleanup caches [--min-mb 50] [--json]
+bdt cleanup caches --clean [--older-than-days N] [--only ID ...] [--yes]   # alias: --fewer-days
 bdt cleanup stale-envs [root] [--days 30] [--min-mb 100] [--json]
 bdt cleanup inspect [root] [--idle-hours 24] [--json]
 bdt cleanup claude-home [root] [--depth 2] [--json]
 bdt cleanup claude-plugins [PATH ...] [--yes]
 ```
 
-`caches`, `stale-envs`, `inspect` (and `claude-home`, below) delete nothing; they feed the `dev-cleanup` skill's overview. `caches` lists the size of the
+`bdt cleanup caches` only reports. With `--clean` it empties the listed caches: the `low`-risk rows, or the ones named
+with `--only <id>` (which also allows `medium`). Without `--yes` it only prints the steps. Rustup toolchains,
+HuggingFace models and Trash are never cleaned automatically.
+`--older-than-days N` (alias `--fewer-days`) keeps what was modified recently (not "used": an old entry that is still in
+use is just re-downloaded):
+
+- podman/docker and Homebrew use their own age option.
+- **bun**: whole `<pkg>@<ver>@@@1` entries and `.npm` manifests by modification date. Entries that a `node_modules`
+  under `$HOME` links into (also nested ones) are kept: that is how `bun install --backend=symlink` (a CLI flag; bunfig
+  and env cannot set it) works, so such projects keep working.
+- **uv**: `archive-v0` entries and `simple-v*` files by modification date. Archives that a virtualenv under `$HOME`
+  links into (`--link-mode=symlink`, also settable in uv's config) are kept. uv does not support deleting in its cache
+  while it runs, so this takes uv's own cache lock and is skipped when uv is busy (this includes `uv run bdt ...`: run
+  it from a plain shell). Lock files, source trees and git checkouts are never cut by date, and `uv cache prune` is not
+  run (it ignores the cutoff).
+- The link scan only covers `$HOME`: a symlink-mode project elsewhere (another drive) is not seen and would need a
+  `bun install` / `uv sync` again. It skips tool dirs (`~/.cache`, `~/.npm`, `~/.cargo`, `~/.bun`, `~/Library/Caches`, ...)
+  and silently passes over unreadable directories; if a `node_modules` or venv it does find cannot be read completely,
+  nothing is deleted.
+- pip, sccache, `~/Library/Logs`, app caches: files by date. Xcode DerivedData: whole project entries by their newest file.
+- npm, pnpm, cargo, NuGet, gradle, Playwright have no age option and cutting them by file date breaks in-use entries, so
+  they are skipped.
+
+A tool that is not installed is never an error: uv, npm, bun, pip and NuGet fall back to deleting their cache files,
+everything else is skipped with a note. The native cleaners are pinned to the listed cache dir. A path that resolves
+outside `$HOME` (a symlinked `~/.gradle`, `~/.npm`) is refused, and real delete errors (permissions, I/O, unreadable
+directories) make the command fail.
+
+`caches` (without `--clean`), `stale-envs`, `inspect` (and `claude-home`, below) delete nothing; they feed the `dev-cleanup` skill's overview. `caches` lists the size of the
 podman/docker, uv/npm/bun/pnpm/pip, cargo/sccache/rustup, NuGet, gradle, HuggingFace, Playwright, Homebrew and
 Xcode caches (plus each `~/Library/Caches` app) with the command that cleans it and its risk. `stale-envs` finds
 `node_modules`, `.venv`, `.next`/`.turbo`, Rust `target/` (next to a `Cargo.toml`) and .NET `bin/`/`obj/` (next
