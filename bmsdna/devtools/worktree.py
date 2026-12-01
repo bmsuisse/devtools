@@ -351,7 +351,25 @@ def _is_squash_merged(repo: Path, head: str, ref: str) -> bool:
     if code != 0 or not squashed:
         return False
     code, cherry = _git_stdout(repo, ["cherry", ref, squashed])
-    return code == 0 and cherry.startswith("-")
+    # A patch-id match is history: also (the merge conflicts, or git is too old for --write-tree) every file the
+    # branch added / changed / deleted must still look that way in `ref`, so a squash that was reverted and
+    # then followed by conflicting edits is not taken for merged.
+    return code == 0 and cherry.startswith("-") and _branch_changes_still_in(repo, base, head, ref)
+
+
+def _changed_paths(repo: Path, a: str, b: str) -> dict[str, str] | None:
+    code, out = _git_stdout(repo, ["diff", "--name-status", "--no-renames", "-z", a, b])
+    if code != 0:
+        return None
+    fields = out.split("\0")
+    return {path: status[:1] for status, path in zip(fields[::2], fields[1::2], strict=False) if status}
+
+
+def _branch_changes_still_in(repo: Path, base: str, head: str, ref: str) -> bool:
+    mine, theirs = _changed_paths(repo, base, head), _changed_paths(repo, base, ref)
+    if mine is None or theirs is None:
+        return False
+    return all(theirs.get(path) == status for path, status in mine.items())
 
 
 def _is_fully_pushed(repo: Path, head: str, remote: str) -> bool:
@@ -360,6 +378,25 @@ def _is_fully_pushed(repo: Path, head: str, remote: str) -> bool:
         return False
     code, out = _git_stdout(repo, ["rev-list", "--count", head, "--not", f"--remotes={remote}"])
     return code == 0 and out == "0"
+
+
+def _path_time(target: Path, worktree_path: Path) -> float | None:
+    """When a path listed by `git status` was last touched: its mtime; a dirty submodule's own last edit (editing a
+    file inside it leaves the directory's mtime alone); for a path that is gone, the mtime of its nearest existing
+    parent directory (which moved when the path went). None when that cannot be told."""
+    try:
+        mtime = target.lstat().st_mtime
+    except OSError:
+        parent = target.parent
+        while parent != worktree_path and not parent.exists():
+            parent = parent.parent
+        try:
+            return parent.stat().st_mtime
+        except OSError:
+            return None
+    if target.is_dir() and not target.is_symlink() and (target / ".git").exists():
+        return _last_edit(target, "HEAD")
+    return mtime
 
 
 def _last_edit(worktree_path: Path, head: str) -> float | None:
@@ -379,26 +416,16 @@ def _last_edit(worktree_path: Path, head: str) -> float | None:
         i += 1
         if len(entry) < 4:
             continue
+        targets = [worktree_path / entry[3:]]
         if entry[0] in "RC" or entry[1] in "RC":
-            i += 1  # a rename / copy is followed by its original path as a separate field
-        target = worktree_path / entry[3:]
-        try:
-            mtime = target.lstat().st_mtime
-        except OSError:
-            parent = target.parent
-            while parent != worktree_path and not parent.exists():
-                parent = parent.parent
-            try:
-                times.append(parent.stat().st_mtime)
-            except OSError:
+            # a rename / copy is followed by its original path as a separate field; a moved file keeps its old
+            # mtime, so the directory it left counts as activity too
+            targets.append(worktree_path / entries[i])
+            i += 1
+        for target in targets:
+            mtime = _path_time(target, worktree_path)
+            if mtime is None:
                 return None
-            continue
-        if target.is_dir() and not target.is_symlink() and (target / ".git").exists():
-            sub = _last_edit(target, "HEAD")
-            if sub is None:
-                return None
-            times.append(sub)
-        else:
             times.append(mtime)
     if head:
         code, out = _git_stdout(worktree_path, ["log", "-1", "--format=%ct", head])
@@ -629,7 +656,12 @@ def clean_worktrees(
                     return
             if wt.dirty:
                 # a dirty worktree is removed with --force: look again right before, since it may have been
-                # edited since it was assessed (the DB-host prompt above can wait indefinitely)
+                # edited or switched to another branch since it was assessed (the DB-host prompt above can
+                # wait indefinitely)
+                now_entry = next((e for e in _parse_worktree_list(repo) if Path(e["path"]) == wt.path), None)
+                if now_entry is None or now_entry.get("branch") != wt.branch or now_entry.get("head") != wt.head:
+                    skipped_notes.append(f"  skip {wt.path} (changed meanwhile)")
+                    continue
                 wt.dirty = _is_dirty(wt.path)
                 wt.last_edit = _last_edit(wt.path, wt.head) if wt.dirty else None
                 reasons, blockers = wt.assess(pushed=pushed, dirty_older_than_days=dirty_older_than)

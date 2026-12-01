@@ -704,6 +704,69 @@ def test_a_reverted_squash_merge_is_not_called_merged(tmp_path) -> None:
     assert feature.squash_merged_into == []
 
 
+def test_a_reverted_squash_followed_by_conflicting_edits_is_not_called_merged(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "reverted")
+    (path / "a.txt").write_text("a")
+    (path / "README.md").write_text("feature")
+    _git(["add", "."], cwd=path)
+    _git(["commit", "-q", "-m", "feature"], cwd=path)
+    _squash_merge(repo, "reverted")
+    _git(["revert", "--no-edit", "HEAD"], cwd=repo)
+    _commit_in(repo, "README.md", "rewritten differently", "conflicting edit")  # a.txt is gone from main
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "reverted")
+
+    assert feature.squash_merged_into == []
+
+
+def test_a_recent_rename_makes_a_dirty_worktree_fresh(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "renamed-today")
+    _age(path, 100)
+    _git(["mv", "README.md", "RENAMED.md"], cwd=path)  # keeps the old mtime
+    import os
+    import time
+
+    old = time.time() - 100 * 86400
+    os.utime(path / "RENAMED.md", (old, old))  # the file itself looks old; the directory it left does not
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert path.exists()
+
+
+def test_a_worktree_switched_to_another_branch_during_the_db_prompt_is_kept(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo", pyproject="[tool.pgdevkit]\nname = 'ccmt'\n")
+    path = add_worktree(repo, "switched")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    def confirm_after_switching(host, port):
+        _git(["checkout", "-q", "-b", "other"], cwd=path)
+        return True
+
+    monkeypatch.setattr("bmsdna.devtools.worktree.testdb.confirm_remote_host", confirm_after_switching)
+    monkeypatch.setattr(
+        "bmsdna.devtools.worktree.testdb.drop_database", lambda *a, **k: subprocess.CompletedProcess([], 0)
+    )
+
+    clean_worktrees(
+        tmp_path,
+        remote="origin",
+        keep_dbs=False,
+        yes=True,
+        pg_host="localhost",
+        pg_port=54322,
+        pg_user="tester",
+        dirty_older_than=7,
+    )
+
+    assert path.exists()
+
+
 def test_a_dirty_worktree_edited_while_the_db_prompt_waited_is_kept(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
     repo = init_repo(tmp_path / "repo", pyproject="[tool.pgdevkit]\nname = 'ccmt'\n")
