@@ -660,6 +660,82 @@ def test_clean_worktrees_without_yes_warns_about_dirty_removals(tmp_path, capsys
     assert path.exists()
 
 
+def test_a_recently_deleted_file_makes_a_dirty_worktree_fresh(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "deleted-today")
+    _age(path, 100)
+    (path / "README.md").unlink()  # nothing left to date, but the directory's mtime moved just now
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert path.exists()
+
+
+def test_an_edit_inside_a_dirty_submodule_makes_the_worktree_fresh(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    sub_repo = init_repo(tmp_path / "sub")
+    repo = init_repo(tmp_path / "repo")
+    add_submodule(repo, sub_repo)
+    path = add_worktree(repo, "with-sub")
+    _git(["-c", "protocol.file.allow=always", "submodule", "update", "--init"], cwd=path)
+    _age(path, 100)
+    (path / "vendor" / "sub" / "README.md").write_text("edited today")  # the submodule dir's own mtime stays old
+    import os
+    import time
+
+    old = time.time() - 100 * 86400
+    os.utime(path / "vendor" / "sub", (old, old))
+
+    _clean(tmp_path, dirty_older_than=7)
+
+    assert path.exists()
+
+
+def test_a_reverted_squash_merge_is_not_called_merged(tmp_path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    path = add_worktree(repo, "reverted")
+    _commit_in(path, "a.txt")
+    _squash_merge(repo, "reverted")
+    _git(["revert", "--no-edit", "HEAD"], cwd=repo)
+
+    feature = next(w for w in collect_worktrees(repo, remote="origin") if w.branch == "reverted")
+
+    assert feature.squash_merged_into == []
+
+
+def test_a_dirty_worktree_edited_while_the_db_prompt_waited_is_kept(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+    repo = init_repo(tmp_path / "repo", pyproject="[tool.pgdevkit]\nname = 'ccmt'\n")
+    path = add_worktree(repo, "edited-meanwhile")
+    (path / "scratch.txt").write_text("x")
+    _age(path, 100)
+
+    def confirm_after_editing(host, port):
+        (path / "scratch.txt").write_text("edited while the prompt was open")
+        return True
+
+    monkeypatch.setattr("bmsdna.devtools.worktree.testdb.confirm_remote_host", confirm_after_editing)
+    monkeypatch.setattr(
+        "bmsdna.devtools.worktree.testdb.drop_database",
+        lambda *a, **k: subprocess.CompletedProcess([], 0),
+    )
+
+    clean_worktrees(
+        tmp_path,
+        remote="origin",
+        keep_dbs=False,
+        yes=True,
+        pg_host="localhost",
+        pg_port=54322,
+        pg_user="tester",
+        dirty_older_than=7,
+    )
+
+    assert path.exists()
+    assert (path / "scratch.txt").read_text() == "edited while the prompt was open"
+
+
 def test_clean_worktrees_with_yes_removes_each_worktree_before_examining_the_next(tmp_path, monkeypatch) -> None:
     from bmsdna.devtools import worktree as wt_mod
 

@@ -328,12 +328,14 @@ def _is_squash_merged(repo: Path, head: str, ref: str) -> bool:
     """Whether `head`'s changes already live in `ref` although `head` is not an ancestor of it -- what a squash
     (or rebase) merge of a PR leaves behind: the branch's commits are never reachable from the target.
 
-    Two independent checks, either one is enough:
+    Two checks:
     1. Merging `head` into `ref` cleanly yields exactly `ref`'s own tree, i.e. the branch adds nothing.
        Survives later commits on `ref` that touch the same files.
     2. The branch's whole diff, squashed into one commit, has the same patch-id as some commit on `ref`
-       (`git cherry`). Survives later commits on `ref` that touch the same *lines* (where 1. conflicts).
-    A branch whose changes were merged and then reverted on `ref` is deliberately not recognised by either.
+       (`git cherry`). Survives later commits on `ref` that touch the same *lines*, where 1. conflicts -- but
+       only when the merge conflicts: a merge that goes through cleanly yet changes `ref`'s tree means the
+       branch's changes are NOT (any longer) in `ref`, e.g. the squash merge was reverted, so a patch-id
+       match is then just history.
     """
     code, base = _git_stdout(repo, ["merge-base", ref, head])
     if code != 0 or not base:
@@ -342,8 +344,7 @@ def _is_squash_merged(repo: Path, head: str, ref: str) -> bool:
     code, out = _git_stdout(repo, ["merge-tree", "--write-tree", ref, head])
     if code == 0 and out:
         _, ref_tree = _git_stdout(repo, ["rev-parse", f"{ref}^{{tree}}"])
-        if out.splitlines()[0] == ref_tree:
-            return True
+        return out.splitlines()[0] == ref_tree
     code, squashed = _git_stdout(
         repo, ["commit-tree", f"{head}^{{tree}}", "-p", base, "-m", "squashed"], env=_SQUASH_ENV
     )
@@ -363,21 +364,42 @@ def _is_fully_pushed(repo: Path, head: str, remote: str) -> bool:
 
 def _last_edit(worktree_path: Path, head: str) -> float | None:
     """Unix time of the newest sign of work in a dirty worktree: the latest mtime among its modified / untracked
-    files, or its HEAD commit if that is newer. None when nothing could be determined (callers must then
-    treat it as "just edited")."""
+    files, or its HEAD commit if that is newer. A deleted file is dated by the mtime of its nearest existing
+    parent directory (which moved when the file went); a dirty submodule by its own last edit, since editing a
+    file inside it leaves the directory's mtime alone. None when something could not be dated -- callers must
+    then treat the worktree as "just edited"."""
     result = _run_capture(["git", "-C", str(worktree_path), "status", "--porcelain", "-z", "--untracked-files=all"])
     if result.returncode != 0:
         return None
     times: list[float] = []
-    for entry in result.stdout.split("\0"):
+    entries = result.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
         if len(entry) < 4:
             continue
-        # "XY path"; for renames/copies the next NUL-separated field is the old path, which has no "XY " prefix
-        # and is too short / non-existent to matter, so it is simply not found below
+        if entry[0] in "RC" or entry[1] in "RC":
+            i += 1  # a rename / copy is followed by its original path as a separate field
+        target = worktree_path / entry[3:]
         try:
-            times.append((worktree_path / entry[3:]).lstat().st_mtime)
+            mtime = target.lstat().st_mtime
         except OSError:
-            continue  # a deleted file has no mtime
+            parent = target.parent
+            while parent != worktree_path and not parent.exists():
+                parent = parent.parent
+            try:
+                times.append(parent.stat().st_mtime)
+            except OSError:
+                return None
+            continue
+        if target.is_dir() and not target.is_symlink() and (target / ".git").exists():
+            sub = _last_edit(target, "HEAD")
+            if sub is None:
+                return None
+            times.append(sub)
+        else:
+            times.append(mtime)
     if head:
         code, out = _git_stdout(worktree_path, ["log", "-1", "--format=%ct", head])
         if code == 0 and out.isdigit():
@@ -578,7 +600,6 @@ def clean_worktrees(
     skipped_notes: list[str] = []
     removed = 0
     db_host_ok: bool | None = None  # asked at most once, and only when a removal would actually drop a DB
-    now = time.time()
     if yes:
         print(f"Removing worktrees ({scope}) as they are found:")
 
@@ -587,7 +608,7 @@ def clean_worktrees(
         for wt in iter_worktrees(repo, remote):
             if wt.is_main or wt.branch in PROTECTED_BRANCHES:
                 continue
-            reasons, blockers = wt.assess(pushed=pushed, dirty_older_than_days=dirty_older_than, now=now)
+            reasons, blockers = wt.assess(pushed=pushed, dirty_older_than_days=dirty_older_than)
             if blockers or not reasons:
                 if blockers:
                     skipped_notes.append(f"  skip {wt.path} ({', '.join(blockers)})")
@@ -606,6 +627,15 @@ def clean_worktrees(
                     print("Aborted: database host not confirmed.")
                     _prune_worktrees(repo if removed_in_repo else None)
                     return
+            if wt.dirty:
+                # a dirty worktree is removed with --force: look again right before, since it may have been
+                # edited since it was assessed (the DB-host prompt above can wait indefinitely)
+                wt.dirty = _is_dirty(wt.path)
+                wt.last_edit = _last_edit(wt.path, wt.head) if wt.dirty else None
+                reasons, blockers = wt.assess(pushed=pushed, dirty_older_than_days=dirty_older_than)
+                if blockers or not reasons:
+                    skipped_notes.append(f"  skip {wt.path} ({', '.join(blockers) or 'changed meanwhile'})")
+                    continue
             result, db_results = remove_worktree(
                 wt, drop_dbs=not keep_dbs, pg_host=pg_host, pg_port=pg_port, pg_user=pg_user, force=wt.dirty
             )
