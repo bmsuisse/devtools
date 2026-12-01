@@ -1,8 +1,9 @@
-"""Read-only disk-usage reports behind `bdt cleanup caches`, `bdt cleanup stale-envs` and `bdt cleanup inspect`.
+"""Disk-usage reports behind `bdt cleanup caches`, `bdt cleanup stale-envs` and `bdt cleanup inspect`.
 
-Nothing here deletes anything: each row carries the command that would clean it, for the caller to run after the
-user picked it (see the dev-cleanup skill). Sizes come from `du -sk` where available (it counts hard links once,
-which matters for the uv/pnpm stores), else from a plain directory walk.
+The reports are read-only: each cache row carries the command that would clean it, for the caller to run after the
+user picked it (see the dev-cleanup skill). The only code here that deletes is `plan_clean` / `run_clean`, behind
+`bdt cleanup caches --clean`. Sizes come from `du -sk` where available (it counts hard links once, which matters for
+the uv/pnpm stores), else from a plain directory walk.
 """
 
 from __future__ import annotations
@@ -12,9 +13,10 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from bmsdna.devtools import worktree as worktree_mod
@@ -208,6 +210,281 @@ def scan_caches(home: Path, min_mb: float) -> list[CacheRow]:
         for row, mb in zip(rows, ex.map(lambda r: size_mb(r.path), rows), strict=True):
             row.size_mb = mb
     return sorted((r for r in rows if r.size_mb >= min_mb), key=lambda r: -r.size_mb)
+
+
+# --- cleaning caches ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Run:
+    """Run a tool's own cleaner. If the tool is not installed, `fallback` runs instead (file based), else the step
+    is skipped: a missing CLI is never an error."""
+
+    argv: tuple[str, ...]
+    fallback: tuple[Step, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()  # pins the tool to the cache dir that was listed
+    timeout: float = 3600
+    busy: str = ""  # on timeout: skip with this note instead of failing (the tool waits on a lock)
+
+    def describe(self) -> str:
+        return shlex.join(self.argv)
+
+
+@dataclass(frozen=True)
+class Remove:
+    path: Path
+
+    def describe(self) -> str:
+        return _rm(self.path)
+
+
+@dataclass(frozen=True)
+class PruneOld:
+    """Delete by file date (mtime) for tools without an age option: single files, or with `entries` (a glob relative
+    to `path`) whole entries judged by their newest file or directory (for caches where half an entry is useless,
+    and whose files may carry old tarball dates)."""
+
+    path: Path
+    days: int
+    entries: str | None = None
+
+    def describe(self) -> str:
+        what = f"entries {self.entries}" if self.entries else "files"
+        return f"delete {what} not modified for {self.days} days under {shlex.quote(str(self.path))}"
+
+
+@dataclass(frozen=True)
+class PruneDangling:
+    """Remove symlinks whose target is gone (after entries were pruned), then the directories left empty."""
+
+    path: Path
+
+    def describe(self) -> str:
+        return f"delete dangling symlinks and empty directories under {shlex.quote(str(self.path))}"
+
+
+Step = Run | Remove | PruneOld | PruneDangling
+
+
+@dataclass
+class CleanPlan:
+    row: CacheRow
+    steps: list[Step] = field(default_factory=list)
+    skipped: str = ""
+
+
+@dataclass
+class CleanResult:
+    id: str
+    status: str  # dry-run | cleaned | failed | skipped
+    detail: str
+    steps: list[str]
+    size_mb_before: float
+    size_mb_after: float | None = None
+
+
+# uv blocks on a cache lock while any other uv process runs (including `uv run bdt ...` itself)
+_UV_WAIT = 30
+_UV_BUSY = "uv cache is in use by another uv process (e.g. `uv run`); run it again from a plain shell"
+
+
+def _full_steps(row: CacheRow) -> list[Step] | None:
+    """The whole cache; None = needs a human (placeholders in the command, or "check first")."""
+    own = {
+        "docker": ("docker", "system", "prune", "-a", "-f"),
+        "pnpm": ("pnpm", "store", "prune"),
+        "homebrew": ("brew", "cleanup", "--prune=all"),
+        "xcode-sim": ("xcrun", "simctl", "delete", "unavailable"),
+    }
+    if row.id in own:
+        return [Run(own[row.id])]
+    # tools whose cache is plain files: without the CLI, delete them directly
+    by_file = {
+        "uv": ("uv", "--cache-dir", str(row.path), "cache", "clean"),
+        "npm": ("npm", "cache", "clean", "--force"),
+        "bun": ("bun", "pm", "cache", "rm"),
+        "pip": ("pip", "cache", "purge"),
+        "nuget": ("dotnet", "nuget", "locals", "all", "--clear"),
+    }
+    if row.id in by_file:
+        target = row.path / "_cacache" if row.id == "npm" else row.path
+        env = (("BUN_INSTALL_CACHE_DIR", str(row.path)),) if row.id == "bun" else ()
+        busy = _UV_BUSY if row.id == "uv" else ""
+        return [
+            Run(by_file[row.id], fallback=(Remove(target),), env=env, timeout=_UV_WAIT if busy else 3600, busy=busy)
+        ]
+    if row.id == "podman":
+        steps: list[Step] = [Run(("podman", "system", "prune", "-a", "-f"))]
+        if sys.platform != "linux":  # the VM disk file only shrinks after an fstrim inside the VM
+            steps.append(Run(("podman", "machine", "ssh", "--", "sudo", "fstrim", "-av")))
+        return steps
+    if row.id == "cargo":
+        return [Remove(row.path / "cache"), Remove(row.path.parent / "git/checkouts")]
+    if row.id == "sccache":
+        return [Run(("sccache", "--stop-server")), Remove(row.path)]
+    if row.id == "logs":
+        return [Remove(p) for p in sorted(row.path.iterdir())] if row.path.is_dir() else []
+    if row.id in {"gradle", "playwright", "xcode-derived"} or row.id.startswith("appcache:"):
+        return [Remove(row.path)]
+    return None  # rustup, huggingface, trash
+
+
+def _aged_steps(row: CacheRow, days: int) -> list[Step] | None:
+    """Only what `days` can be applied to: the tool's own age option, or file dates where partial deletion is safe.
+    None = skipped (caches such as npm, pnpm, NuGet or cargo have no age option and break or lose in-use entries when
+    cut by file date)."""
+    if row.id in {"podman", "docker"}:
+        return [Run((row.id, "system", "prune", "-a", "-f", "--filter", f"until={days * 24}h"))]
+    if row.id == "homebrew":
+        return [Run(("brew", "cleanup", f"--prune={days}"))]
+    if row.id in {"pip", "sccache", "logs"} or row.id.startswith("appcache:"):
+        return [PruneOld(row.path, days)]
+    if row.id == "xcode-derived":
+        return [PruneOld(row.path, days, entries="*")]
+    if row.id == "bun":
+        # `<pkg>@<ver>@@@1` dirs (scoped ones one level down) and the `<hash>.npm` manifests; bun re-downloads
+        # whatever is missing, even through the dangling `<pkg>/<ver>` symlinks, which we remove anyway
+        return [
+            PruneOld(row.path, days, entries="*@@@*"),
+            PruneOld(row.path, days, entries="@*/*@@@*"),
+            PruneOld(row.path, days, entries="*.npm"),
+            PruneDangling(row.path),
+        ]
+    if row.id == "uv":
+        # unpacked wheels (content addressed, re-created on demand) and index metadata; the other buckets hold lock
+        # files, source trees and git checkouts that must stay whole. `uv cache prune` then drops what is left
+        # unreferenced, when uv is installed.
+        return [
+            PruneOld(row.path / "archive-v0", days, entries="*"),
+            *[PruneOld(d, days) for d in sorted(row.path.glob("simple-v*"))],
+            Run(("uv", "--cache-dir", str(row.path), "cache", "prune"), timeout=_UV_WAIT, busy=_UV_BUSY),
+        ]
+    return None
+
+
+def plan_clean(rows: list[CacheRow], only: list[str] | None, older_than_days: int | None) -> list[CleanPlan]:
+    """What `--clean` would do. Without `only` it takes the rows whose risk is `low`; naming ids also allows the
+    medium ones. Rows that cannot be cleaned unattended (or not by age) come back with `skipped` set."""
+    chosen = [r for r in rows if r.id in only] if only else [r for r in rows if r.risk.startswith("low")]
+    plans = []
+    for row in chosen:
+        steps = _full_steps(row) if older_than_days is None else _aged_steps(row, older_than_days)
+        if steps is None:
+            why = "no safe age-based clean for this cache" if older_than_days is not None else "clean it by hand"
+            plans.append(CleanPlan(row, skipped=f"{why}: {row.clean}"))
+        else:
+            plans.append(CleanPlan(row, steps))
+    return plans
+
+
+def _newest_mtime(path: Path) -> float:
+    newest = path.lstat().st_mtime
+    for dp, dirs, files in os.walk(path):
+        for name in files + dirs:
+            with contextlib.suppress(OSError):
+                newest = max(newest, Path(dp, name).lstat().st_mtime)
+    return newest
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _prune_old(step: PruneOld) -> None:
+    cutoff = time.time() - step.days * 86400
+    if step.entries:
+        for entry in step.path.glob(step.entries):
+            with contextlib.suppress(OSError):
+                if _newest_mtime(entry) < cutoff:
+                    _remove(entry)
+        return
+    for dp, _, files in os.walk(step.path, topdown=False):
+        for name in files:
+            file = Path(dp, name)
+            with contextlib.suppress(OSError):
+                if file.lstat().st_mtime < cutoff:
+                    file.unlink()
+        if Path(dp) != step.path:
+            with contextlib.suppress(OSError):
+                Path(dp).rmdir()  # only succeeds once empty
+
+
+def _prune_dangling(path: Path) -> None:
+    for dp, _, files in os.walk(path, topdown=False):
+        for name in files:
+            link = Path(dp, name)
+            with contextlib.suppress(OSError):
+                if link.is_symlink() and not link.exists():
+                    link.unlink()
+        if Path(dp) != path:
+            with contextlib.suppress(OSError):
+                Path(dp).rmdir()
+
+
+def _exec(step: Step, home: Path) -> list[tuple[str, str]]:
+    """(status, detail) per executed step, status ok | skipped | note | failed. Never deletes outside `home`."""
+    if isinstance(step, Run):
+        tool = step.argv[0]
+        if not shutil.which(tool):
+            if not step.fallback:
+                return [("skipped", f"{tool} not installed")]
+            return [("note", f"{tool} not installed, deleted the files directly")] + [
+                o for fb in step.fallback for o in _exec(fb, home)
+            ]
+        try:
+            done = subprocess.run(
+                step.argv,
+                capture_output=True,
+                text=True,
+                timeout=step.timeout,
+                check=False,
+                env={**os.environ, **dict(step.env)},
+            )
+        except subprocess.TimeoutExpired:
+            if step.busy:
+                return [("skipped", step.busy)]
+            return [("failed", f"{step.describe()}: timed out after {step.timeout:.0f}s")]
+        except OSError as e:
+            return [("failed", f"{step.describe()}: {e}")]
+        if done.returncode:
+            return [
+                ("failed", f"{step.describe()}: exit {done.returncode} {(done.stderr or done.stdout).strip()[-300:]}")
+            ]
+        return [("ok", "")]
+    if home not in step.path.absolute().parents:
+        return [("failed", f"refusing to delete {step.path}: not inside {home}")]
+    if not step.path.exists() and not step.path.is_symlink():
+        return [("skipped", f"{step.path} does not exist")]
+    try:
+        if isinstance(step, Remove):
+            _remove(step.path)
+        elif isinstance(step, PruneOld):
+            _prune_old(step)
+        else:
+            _prune_dangling(step.path)
+    except OSError as e:
+        return [("failed", f"{step.describe()}: {e}")]
+    return [("ok", "")]
+
+
+def run_clean(plan: CleanPlan, home: Path, *, execute: bool) -> CleanResult:
+    row = plan.row
+    steps = [s.describe() for s in plan.steps]
+    if plan.skipped:
+        return CleanResult(row.id, "skipped", plan.skipped, steps, row.size_mb)
+    if not execute:
+        return CleanResult(row.id, "dry-run", "", steps, row.size_mb)
+    outcomes = [o for s in plan.steps for o in _exec(s, home)]
+    problems = [d for status, d in outcomes if status == "failed"]
+    notes = [d for status, d in outcomes if status in {"skipped", "note"}]
+    after = size_mb(row.path)
+    if problems:
+        return CleanResult(row.id, "failed", "; ".join(problems), steps, row.size_mb, after)
+    status = "cleaned" if any(status == "ok" for status, _ in outcomes) else "skipped"
+    return CleanResult(row.id, status, "; ".join(notes), steps, row.size_mb, after)
 
 
 # --- stale build / dependency dirs ---------------------------------------

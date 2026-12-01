@@ -813,17 +813,26 @@ requires typing `yes` at an interactive prompt whenever `--pg-host` isn't
 database on a shared/remote Postgres instance without a human confirming it
 directly.
 
-### Read-only disk-usage reports
+### Disk-usage reports
 
 ```bash
 bdt cleanup caches [--min-mb 50] [--json]
+bdt cleanup caches --clean [--older-than-days N] [--only ID ...] [--yes]   # alias: --fewer-days
 bdt cleanup stale-envs [root] [--days 30] [--min-mb 100] [--json]
 bdt cleanup inspect [root] [--idle-hours 24] [--json]
 bdt cleanup claude-home [root] [--depth 2] [--json]
 bdt cleanup claude-plugins [PATH ...] [--yes]
 ```
 
-`caches`, `stale-envs`, `inspect` (and `claude-home`, below) delete nothing; they feed the `dev-cleanup` skill's overview. `caches` lists the size of the
+`bdt cleanup caches` only reports. With `--clean` it empties the listed caches: the `low`-risk rows, or the ones named
+with `--only <id>` (which also allows `medium`). Without `--yes` it only prints the steps. Rustup toolchains,
+HuggingFace models and Trash are never cleaned automatically.
+`--older-than-days N` (alias `--fewer-days`) keeps what was used recently: podman/docker and Homebrew use their own
+age option, pip, sccache, `~/Library/Logs`, app caches and Xcode DerivedData are cut by file modification date, and
+every other cache (uv, npm, bun, pnpm, cargo, NuGet, gradle, Playwright, ...) is skipped because it has no age
+option and deleting single files from it would break in-use entries.
+
+`caches` (without `--clean`), `stale-envs`, `inspect` (and `claude-home`, below) delete nothing; they feed the `dev-cleanup` skill's overview. `caches` lists the size of the
 podman/docker, uv/npm/bun/pnpm/pip, cargo/sccache/rustup, NuGet, gradle, HuggingFace, Playwright, Homebrew and
 Xcode caches (plus each `~/Library/Caches` app) with the command that cleans it and its risk. `stale-envs` finds
 `node_modules`, `.venv`, `.next`/`.turbo`, Rust `target/` (next to a `Cargo.toml`) and .NET `bin/`/`obj/` (next
