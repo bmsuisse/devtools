@@ -28,11 +28,13 @@ Labels: `test-<area>`, `test-full` (everything), `test-none` (no tests; lint and
 1. Not a PR: a run of a release branch itself (`release_branches`, default main, master, test, uat, stage), after a push or
    started manually, runs nothing (promoted code was tested on its way into `dev`); anything else (nightly, manual runs
    on other branches) and forks run everything.
-2. Branch flow: promotions (dev -> test -> main -> dev) run nothing; `fix/*` and `hotfix/*` into `main` are tested and `cherry/*` (a subset of `test` ported to `main`) runs
+2. Branch flow: promotions (dev -> test -> main -> dev) run nothing; `fix/*` and `hotfix/*` into `main` are tested and `cherry/*` (a subset of `test`, `uat` or `stage` ported to `main`) runs
    the full suite whatever its label; both must be cut from `main`; any other PR into `test`/`main` is an error.
    `uat` and `stage` are optional environment branches without a fixed place in that flow: any PR may target them.
    One from `dev`, `test`, `main` or the other environment branch is a promotion (nothing runs), `cherry/*` runs the
    full suite whatever its label, anything else is tested like a PR into `dev`. No base check: they may carry any code.
+   Code reaches `main` once it ran on a real test server: `uat` / `stage` -> `main` is a promotion like `test` -> `main`,
+   and a `cherry/*` port to `main` may pick its commits from `test`, `uat` or `stage`.
 3. PR labels decide. Without a usable label the changed files decide (`on_missing = "infer"`): nothing changed or
    only `non_code` files -> none, only files an area owns (its tests, or `paths`) -> those areas, any other file ->
    everything. An area without tests (such as `infra`) selects nothing to run: `runTests` stays true, every tier is off.
@@ -66,7 +68,7 @@ ENV_BRANCHES = frozenset(
     {"uat", "stage"}
 )  # optional environments (UAT: stable acceptance test, stage: production + other UI)
 FIX_PREFIXES = ("fix/", "hotfix/")
-PORT_PREFIXES = ("cherry/",)  # a subset of test cherry-picked onto a branch cut from main
+PORT_PREFIXES = ("cherry/",)  # a subset of test / uat / stage cherry-picked onto a branch cut from main
 DEFAULT_RELEASE_BRANCHES = ("main", "master", "test", "uat", "stage")  # environment branches: code lands here after dev
 # A merge landed on the branch, or a manual re-run of it: deploy only.
 PUSH_REASONS = frozenset({"IndividualCI", "BatchedCI", "Manual"})
@@ -310,6 +312,8 @@ def classify_pr(source: str, target: str) -> tuple[Literal["promotion", "tested"
         if source.startswith(PORT_PREFIXES):
             return "ported", f"port branch {source} -> {target}"
         return "tested", f"{source} -> {target}"
+    if target == "main" and source in ENV_BRANCHES:
+        return "promotion", f"{source} -> {target}"
     if source in LONG_LIVED and target in LONG_LIVED:
         if (source, target) in PROMOTIONS:
             return "promotion", f"{source} -> {target}"
@@ -329,7 +333,7 @@ def classify_pr(source: str, target: str) -> tuple[Literal["promotion", "tested"
             return "ported", f"port branch {source} -> main"
         return (
             "rejected",
-            f"only fix/*, hotfix/*, cherry/* branches and the test -> main promotion may target main, not {source}",
+            f"only fix/*, hotfix/*, cherry/* branches and the test / uat / stage -> main promotions may target main, not {source}",
         )
     return "tested", f"{source} -> {target}"
 

@@ -396,9 +396,18 @@ def test_other_pr_into_env_branch_is_tested_by_label_without_base_check(config, 
     assert (result.kind, result.areas) == ("areas", {"orders"})
 
 
-def test_env_branch_cannot_be_promoted_into_test_or_main(config) -> None:
-    assert plan_for(config, pr("uat", "main"), labels=["test-full"]).kind == "error"
-    assert plan_for(config, pr("stage", "test"), labels=["test-full"]).kind == "error"
+@pytest.mark.parametrize("source", ["uat", "stage"])
+def test_env_branch_into_main_is_a_promotion_without_base_check(config, source) -> None:
+    def violated() -> None:
+        raise BranchFlowError("must not be checked")
+
+    result = plan_for(config, pr(source, "main"), labels=OSError("must not be read"), fix_base=violated)
+    assert result.kind == "none" and "promotion" in result.reason
+
+
+@pytest.mark.parametrize("source", ["uat", "stage"])
+def test_env_branch_cannot_be_promoted_into_test(config, source) -> None:
+    assert plan_for(config, pr(source, "test"), labels=["test-full"]).kind == "error"
 
 
 def test_fix_branch_with_dev_commits_is_an_error(config) -> None:

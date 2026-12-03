@@ -1090,7 +1090,7 @@ Order of decision, always logged with its reason:
    `refs/pull/<id>/merge` is planned like that PR (a fork PR still runs everything).
 2. Branch flow: promotions (`dev` -> `test`, `test` -> `main`, `main` -> `dev`) run nothing. `fix/*` / `hotfix/*` into
    `main` are tested and must be cut from `main` (no unreleased `dev` commits). `cherry/*` ports a subset of
-   `test` to `main`: cut `cherry/<topic>-to-main` from `main` and `git cherry-pick` the wanted commits (never merge
+   `test`, `uat` or `stage` to `main`: cut `cherry/<topic>-to-main` from `main` and `git cherry-pick` the wanted commits (never merge
    `test` or `dev` into it), same base check. `main` gets a combination `test` never ran, so a port always runs the
    full suite and its labels are ignored (`bdt pr create` still wants one: pass `test-full`). That check needs full history
    (`fetchDepth: 0` on the checkout); in a shallow checkout or when the refs cannot be fetched it is skipped with a
@@ -1099,7 +1099,8 @@ Order of decision, always logged with its reason:
    `uat` (stable acceptance test, separate data) and `stage` (production with another UI version) are optional
    environment branches outside that flow: any PR may target them, no base check. One from `dev`, `test`, `main` or the
    other of the two is a promotion (nothing runs), `cherry/*` (`cherry/<topic>-to-uat`) runs the full suite like a port to
-   `main`, any other PR is tested by its labels like one into `dev`. They cannot be promoted on into `test` / `main`.
+   `main`, any other PR is tested by its labels like one into `dev`. Code reaches `main` once it ran on a real test
+   server, so `uat` -> `main` and `stage` -> `main` are promotions too (nothing runs); neither may go into `test`.
 3. PR labels decide. No usable label (none, or only unknown `test-*` ones, which are warned about): the changed files
    (merge commit against its first parent) decide. Nothing changed or only `non_code` files -> nothing runs, only files
    an area owns (its tests, or its `paths`) -> those areas, any other file -> everything. `on_missing = "fail"` fails the build instead.
