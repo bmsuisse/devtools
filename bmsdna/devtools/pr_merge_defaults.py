@@ -20,7 +20,7 @@ from pathlib import Path
 from bmsdna.devtools.bdt_config import load_bdt_table
 from bmsdna.devtools.pr_create_args import Host, PrCreateOptions
 
-DEFAULT_LONG_LIVED_BRANCHES = ("dev", "develop", "test", "main", "master", "release/*")
+DEFAULT_LONG_LIVED_BRANCHES = ("dev", "develop", "test", "uat", "stage", "main", "master", "release/*")
 
 
 def long_lived_branches(start: Path | None = None) -> tuple[str, ...]:

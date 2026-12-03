@@ -6,7 +6,7 @@ Configured under `[tool.bdt.ci.plan]` in pyproject.toml (the table must exist, e
     on_missing = "infer"            # PR without a usable label: "infer" from the changed files (default) or "fail"
     non_code = ["docs/**", "*.md"]  # files no test reads or ships; explicit per repo (`*.md` = root only, `**/*.md` = all)
                                     # (the `bdt translate` file, translations.toml, is always one of them)
-    release_branches = ["main", "master", "test", "stage"]  # runs of these (push or manual) plan no tests (default as shown)
+    release_branches = ["main", "master", "test", "uat", "stage"]  # runs of these (push or manual) plan no tests (default as shown)
 
     [tool.bdt.ci.plan.tiers.unit]   # default tiers: unit = tests/unit, e2e = tests/e2e
     dir = "tests/unit"              # areas = sub-folders with tests (snake_case folder <-> kebab-case label)
@@ -25,11 +25,14 @@ to that folder, so a file outside it is a `../` path: own it with `paths` (`infr
 Labels: `test-<area>`, `test-full` (everything), `test-none` (no tests; lint and build still run). The legacy
 `e2e-<area>` labels count as `test-<area>`. Order of decision (the reason is always reported):
 
-1. Not a PR: a run of a release branch itself (`release_branches`, default main, master, test, stage), after a push or
+1. Not a PR: a run of a release branch itself (`release_branches`, default main, master, test, uat, stage), after a push or
    started manually, runs nothing (promoted code was tested on its way into `dev`); anything else (nightly, manual runs
    on other branches) and forks run everything.
 2. Branch flow: promotions (dev -> test -> main -> dev) run nothing; `fix/*` and `hotfix/*` into `main` are tested and `cherry/*` (a subset of `test` ported to `main`) runs
    the full suite whatever its label; both must be cut from `main`; any other PR into `test`/`main` is an error.
+   `uat` and `stage` are optional environment branches without a fixed place in that flow: any PR may target them.
+   One from `dev`, `test`, `main` or the other environment branch is a promotion (nothing runs), `cherry/*` runs the
+   full suite whatever its label, anything else is tested like a PR into `dev`. No base check: they may carry any code.
 3. PR labels decide. Without a usable label the changed files decide (`on_missing = "infer"`): nothing changed or
    only `non_code` files -> none, only files an area owns (its tests, or `paths`) -> those areas, any other file ->
    everything. An area without tests (such as `infra`) selects nothing to run: `runTests` stays true, every tier is off.
@@ -59,9 +62,12 @@ IGNORED_DIRS = frozenset({"__pycache__", "node_modules"})  # never hold tests, e
 UNMATCHED_AREA = "shared"
 LONG_LIVED = frozenset({"dev", "test", "main"})
 PROMOTIONS = frozenset({("dev", "test"), ("test", "main"), ("main", "dev")})
+ENV_BRANCHES = frozenset(
+    {"uat", "stage"}
+)  # optional environments (UAT: stable acceptance test, stage: production + other UI)
 FIX_PREFIXES = ("fix/", "hotfix/")
 PORT_PREFIXES = ("cherry/",)  # a subset of test cherry-picked onto a branch cut from main
-DEFAULT_RELEASE_BRANCHES = ("main", "master", "test", "stage")  # environment branches: code lands here after dev
+DEFAULT_RELEASE_BRANCHES = ("main", "master", "test", "uat", "stage")  # environment branches: code lands here after dev
 # A merge landed on the branch, or a manual re-run of it: deploy only.
 PUSH_REASONS = frozenset({"IndividualCI", "BatchedCI", "Manual"})
 INFRA_AREA = "infra"  # owns `infra/**` by default when the repo has an infra/ folder; usually has no tests
@@ -298,6 +304,12 @@ class Plan:
 
 def classify_pr(source: str, target: str) -> tuple[Literal["promotion", "tested", "ported", "rejected"], str]:
     """How a PR from `source` into `target` (branch names, no `refs/heads/`) is treated."""
+    if target in ENV_BRANCHES:
+        if source != target and source in LONG_LIVED | ENV_BRANCHES:
+            return "promotion", f"{source} -> {target}"
+        if source.startswith(PORT_PREFIXES):
+            return "ported", f"port branch {source} -> {target}"
+        return "tested", f"{source} -> {target}"
     if source in LONG_LIVED and target in LONG_LIVED:
         if (source, target) in PROMOTIONS:
             return "promotion", f"{source} -> {target}"

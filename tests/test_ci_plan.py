@@ -368,6 +368,39 @@ def test_cherry_branch_is_only_allowed_into_main(config) -> None:
     assert plan_for(config, pr("cherry/x", "test"), labels=["test-full"]).kind == "error"
 
 
+@pytest.mark.parametrize("target", ["uat", "stage"])
+@pytest.mark.parametrize("source", ["dev", "test", "main", "uat", "stage"])
+def test_long_lived_branch_into_env_branch_is_a_promotion(config, source, target) -> None:
+    if source == target:
+        return
+    result = plan_for(config, pr(source, target), labels=OSError("must not be read"))
+    assert result.kind == "none" and "promotion" in result.reason
+
+
+@pytest.mark.parametrize("target", ["uat", "stage"])
+def test_cherry_branch_into_env_branch_runs_the_full_suite_without_base_check(config, target) -> None:
+    def violated() -> None:
+        raise BranchFlowError("must not be checked")
+
+    result = plan_for(config, pr(f"cherry/x-to-{target}", target), labels=["test-none"], fix_base=violated)
+    assert result.kind == "full" and result.areas == config.all_areas() and "full suite" in result.reason
+
+
+@pytest.mark.parametrize("target", ["uat", "stage"])
+@pytest.mark.parametrize("source", ["feat/x", "fix/x", "hotfix/x"])
+def test_other_pr_into_env_branch_is_tested_by_label_without_base_check(config, source, target) -> None:
+    def violated() -> None:
+        raise BranchFlowError("must not be checked")
+
+    result = plan_for(config, pr(source, target), labels=["test-orders"], fix_base=violated)
+    assert (result.kind, result.areas) == ("areas", {"orders"})
+
+
+def test_env_branch_cannot_be_promoted_into_test_or_main(config) -> None:
+    assert plan_for(config, pr("uat", "main"), labels=["test-full"]).kind == "error"
+    assert plan_for(config, pr("stage", "test"), labels=["test-full"]).kind == "error"
+
+
 def test_fix_branch_with_dev_commits_is_an_error(config) -> None:
     def violated() -> None:
         raise BranchFlowError("contains unreleased dev commits")
@@ -397,8 +430,8 @@ def test_push_or_manual_run_of_test_or_main_runs_nothing(config) -> None:
             assert plan_for(config, Context(branch=branch, reason=reason)).kind == "none"
 
 
-@pytest.mark.parametrize("branch", ["master", "stage"])
-def test_default_release_branches_also_cover_master_and_stage(config, branch) -> None:
+@pytest.mark.parametrize("branch", ["master", "uat", "stage"])
+def test_default_release_branches_also_cover_master_uat_and_stage(config, branch) -> None:
     assert plan_for(config, Context(branch=branch, reason="Manual")).kind == "none"
 
 
