@@ -356,7 +356,7 @@ A PR from a feature branch also defaults to **squash** and **delete source branc
 options; on GitHub only `--squash` as the auto-merge method with `--auto-complete`, since there is no per-PR
 delete-branch switch). A PR whose *source* is a long-lived branch (a promotion `dev` -> `test` -> `main`, or a
 back-merge `main` -> `dev`) gets neither: squashing promotions makes every later one conflict again, and the source
-branch must survive. The long-lived branches default to `dev`, `develop`, `test`, `main`, `master` and `release/*`; override them (case-insensitive
+branch must survive. The long-lived branches default to `dev`, `develop`, `test`, `uat`, `stage`, `main`, `master` and `release/*`; override them (case-insensitive
 globs) with `[tool.bdt.pr].long_lived_branches`. A stacked PR's source branch (the target of another open PR) is not
 detected: pass `--delete-source-branch false` for it. An explicit `--squash` / `--delete-source-branch` (also `--squash false`) always wins.
 
@@ -1049,7 +1049,7 @@ the `branching-strategy` skill). Add the table to pyproject.toml (an empty one s
 on_missing = "infer"            # PR without a usable label: infer from the changed files (default) or "fail"
 non_code = ["docs/**", "*.md"]  # files no test reads or ships; explicit per repo (full-match globs: `*.md` = root only, `**/*.md` = every folder)
                                 # the `bdt translate` source file (`[tool.bdt.translate] file`, default translations.toml) always counts too
-release_branches = ["main", "master", "test", "stage"]  # runs of these branches (push or manual) plan no tests (default as shown)
+release_branches = ["main", "master", "test", "uat", "stage"]  # runs of these branches (push or manual) plan no tests (default as shown)
 
 [tool.bdt.ci.plan.tiers.unit]   # default tiers: unit = tests/unit, e2e = tests/e2e (a tier whose folder is missing is skipped)
 dir = "tests/unit"              # areas = sub-folders with tests (test_*.py / *_test.py); `route_planning` <-> `test-route-planning`
@@ -1085,17 +1085,22 @@ in such a repo: that would skip those tests.
 
 Order of decision, always logged with its reason:
 
-1. Not a PR: a run of a release branch itself (`release_branches`, default `main`, `master`, `test`, `stage`), after a
+1. Not a PR: a run of a release branch itself (`release_branches`, default `main`, `master`, `test`, `uat`, `stage`), after a
    push (merge) or started manually, runs nothing (that code was tested on its way into `dev`); the nightly, manual runs on other branches and forks run everything. A manual run of
    `refs/pull/<id>/merge` is planned like that PR (a fork PR still runs everything).
 2. Branch flow: promotions (`dev` -> `test`, `test` -> `main`, `main` -> `dev`) run nothing. `fix/*` / `hotfix/*` into
    `main` are tested and must be cut from `main` (no unreleased `dev` commits). `cherry/*` ports a subset of
-   `test` to `main`: cut `cherry/<topic>-to-main` from `main` and `git cherry-pick` the wanted commits (never merge
+   `test`, `uat` or `stage` to `main`: cut `cherry/<topic>-to-main` from `main` and `git cherry-pick` the wanted commits (never merge
    `test` or `dev` into it), same base check. `main` gets a combination `test` never ran, so a port always runs the
    full suite and its labels are ignored (`bdt pr create` still wants one: pass `test-full`). That check needs full history
    (`fetchDepth: 0` on the checkout); in a shallow checkout or when the refs cannot be fetched it is skipped with a
    warning instead of guessing. Any other PR into `test` / `main` fails the build. Area folders must not be called
    `full` or `none` (they would collide with the labels).
+   `uat` (stable acceptance test, separate data) and `stage` (production with another UI version) are optional
+   environment branches outside that flow: any PR may target them, no base check. One from `dev`, `test`, `main` or the
+   other of the two is a promotion (nothing runs), `cherry/*` (`cherry/<topic>-to-uat`) runs the full suite like a port to
+   `main`, any other PR is tested by its labels like one into `dev`. Code reaches `main` once it ran on a real test
+   server, so `uat` -> `main` and `stage` -> `main` are promotions too (nothing runs); neither may go into `test`.
 3. PR labels decide. No usable label (none, or only unknown `test-*` ones, which are warned about): the changed files
    (merge commit against its first parent) decide. Nothing changed or only `non_code` files -> nothing runs, only files
    an area owns (its tests, or its `paths`) -> those areas, any other file -> everything. `on_missing = "fail"` fails the build instead.
