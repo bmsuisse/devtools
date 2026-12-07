@@ -185,3 +185,66 @@ def test_cli_exit_codes_and_output(tmp_path: Path) -> None:
     assert failed.exit_code == 1
     assert "bad.py" in failed.output
     assert "Refactor these files" in failed.output
+
+
+def test_rust_single_line_cfg_test_item_does_not_swallow_the_production_code_after_it() -> None:
+    lines = ["#[cfg(test)]", "fn helper() {}", *["fn prod() {}"] * 1001]
+    assert rust_line_counts(Path("src/lib.rs"), lines) == (1001, 2)
+
+
+def test_rust_multiline_cfg_test_use_ends_at_its_closing_line() -> None:
+    lines = ["#[cfg(test)]", "use a::{", "    b,", "    c,", "};", *["fn prod() {}"] * 5]
+    assert rust_line_counts(Path("src/lib.rs"), lines) == (5, 5)
+
+
+def test_rust_multiline_cfg_test_signature_and_const() -> None:
+    lines = [
+        "#[cfg(test)]",
+        "fn helper(",
+        "    a: u8,",
+        ") -> u8 {",
+        "    a",
+        "}",
+        "#[cfg(test)]",
+        "const X: &[u8] = &[",
+        "    1,",
+        "];",
+        "fn prod() {}",
+    ]
+    assert rust_line_counts(Path("src/lib.rs"), lines) == (1, 10)
+
+
+def test_rust_cfg_test_with_the_item_on_the_same_line() -> None:
+    lines = ["#[cfg(test)] fn helper() {}", "fn prod() {}"]
+    assert rust_line_counts(Path("src/lib.rs"), lines) == (1, 1)
+
+
+def test_rust_unterminated_cfg_test_runs_to_the_end_of_the_file() -> None:
+    assert rust_line_counts(Path("src/lib.rs"), ["fn a() {}", "#[cfg(test)]", "mod tests {", "    fn t() {}"]) == (1, 3)
+
+
+@pytest.mark.parametrize("folder", ["tests", "generated"])
+def test_the_checkouts_own_location_does_not_change_the_result(tmp_path: Path, folder: str) -> None:
+    project = tmp_path / folder / "project"
+    _write(project / "bdt.toml", "")
+    _write(project / "src" / "lib.rs", _rust(1001, 0))
+    _write(project / "src" / "big.py", "x = 1\n" * 1300)
+    relative = run(["src/lib.rs", "src/big.py"], root=project)
+    tracked = run([], root=project) if (project / ".git").exists() else None
+    assert sorted(f.path.as_posix() for f in relative.findings) == ["src/big.py", "src/lib.rs"]
+    assert tracked is None
+
+
+def test_exclude_globs_are_relative_to_the_project_folder(tmp_path: Path) -> None:
+    _write(tmp_path / "bdt.toml", '[check_files]\nexclude = ["_migrate/**", "**/legacy.py"]\n')
+    _write(tmp_path / "_migrate" / "old.sql", "x\n" * 5000)
+    _write(tmp_path / "src" / "legacy.py", "x = 1\n" * 5000)
+    _write(tmp_path / "src" / "new.py", "x = 1\n" * 5000)
+    result = run(["_migrate/old.sql", "src/legacy.py", "src/new.py"], root=tmp_path)
+    assert [f.path.as_posix() for f in result.findings] == ["src/new.py"]
+
+
+def test_invalid_exclude_is_a_value_error(tmp_path: Path) -> None:
+    (tmp_path / "bdt.toml").write_text("[check_files]\nexclude = 'x'\n")
+    with pytest.raises(ValueError, match="exclude"):
+        load_limits(tmp_path)

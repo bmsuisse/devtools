@@ -1352,7 +1352,13 @@ assumed; `#[cfg(test)] mod tests;` counts its two lines) and a whole file under 
 [tool.bdt.check_files]
 line_limits = { ".py" = 1500 }
 rust_test_lines = 2000
+exclude = ["_migrate/**", "**/legacy.py"]   # globs relative to the project folder: legacy or vendored code
 ```
+
+Files are classified by their path relative to the project folder (the one with the `pyproject.toml` / `bdt.toml` /
+workspace `Cargo.toml`), so a checkout under a folder called `tests` or `generated` is not special. The Rust boundary of a
+`#[cfg(test)]` item is a one-line item (`fn helper() {}`, `use a::b;`, `mod tests;`) or the first following line that starts
+with a closing bracket at the attribute's own indentation (`}`, `};`, `];`), which is where rustfmt puts it.
 
 As a prek hook: `{ id = "check-files", name = "Check File Quality", language = "system", entry = "uv run bdt check-files", types_or = ["sql", "python", "rust", "ts", "vue", "shell", "markdown"] }`.
 

@@ -13,6 +13,10 @@ Configuration: `[tool.bdt.check_files]` (`[check_files]` in bdt.toml, `[workspac
     [tool.bdt.check_files]
     line_limits = { ".py" = 1500 }    # merged over the defaults below
     rust_test_lines = 2000            # test lines allowed per .rs file, in addition to line_limits[".rs"]
+    exclude = ["_migrate/**"]         # globs relative to the project folder, for legacy or vendored code
+
+Paths are classified relative to the project folder (the one holding pyproject.toml / bdt.toml / the workspace
+Cargo.toml), so a checkout under a folder that happens to be called `tests` or `generated` behaves like any other.
 """
 
 from __future__ import annotations
@@ -20,9 +24,9 @@ from __future__ import annotations
 import re
 import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from bmsdna.devtools.bdt_config import load_bdt_table
+from bmsdna.devtools.bdt_config import find_project_root, load_bdt_table
 from bmsdna.devtools.lint_findings import Finding
 
 FORBIDDEN_SQL_PATTERN = re.compile(
@@ -66,45 +70,69 @@ def is_skipped(path: Path) -> bool:
     )
 
 
+_CFG_TEST = "#[cfg(test)]"
+_CLOSERS = "}])"
+
+
+def _item_end(lines: list[str], header: int, indent: str) -> int:
+    """Index of the last line of the item whose first line is `lines[header]`: that line itself when it is complete
+    (`use a::b;`, `mod tests;`, `fn helper() {}`), else the first later line whose first character after the attribute's
+    indentation is a closing bracket (`}`, `};`, `)` or `];`), which is where rustfmt puts the end of a block, a
+    multi-line `use a::{...};` or a multi-line signature."""
+    first = lines[header].strip()
+    if first.endswith(";") or (first.endswith("}") and "{" in first and first.count("{") == first.count("}")):
+        return header
+    for k in range(header + 1, len(lines)):
+        line = lines[k]
+        closes = line.startswith(indent) and len(line) > len(indent) and line[len(indent)] in _CLOSERS
+        if closes and not line.rstrip().endswith("{"):  # `) -> T {` closes the parameters, `} else {` the first branch
+            return k
+    return len(lines) - 1
+
+
 def rust_line_counts(path: Path, lines: list[str]) -> tuple[int, int]:
-    """`(code, test)` line counts of a Rust file."""
+    """`(code, test)` line counts of a Rust file. `path` is relative to the project folder."""
     if "tests" in path.parts[:-1] or path.stem.endswith(("_test", "_tests")):
         return 0, len(lines)
     test = 0
     i = 0
     while i < len(lines):
-        if not lines[i].strip().startswith("#[cfg(test)]"):
+        stripped = lines[i].strip()
+        if not stripped.startswith(_CFG_TEST):
             i += 1
             continue
-        indent = " " * (len(lines[i]) - len(lines[i].lstrip()))
-        j = i + 1
-        while j < len(lines) and lines[j].lstrip().startswith("#["):
-            j += 1  # further attributes of the same item
-        if j < len(lines) and lines[j].rstrip().endswith(";"):
-            end = j
-        else:
-            while j < len(lines) and lines[j].rstrip() != indent + "}":
-                j += 1
-            end = min(j, len(lines) - 1)
+        indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+        rest = stripped[len(_CFG_TEST) :].strip()
+        header = i
+        if not rest or rest.startswith("#["):
+            header = i + 1
+            while header < len(lines) and lines[header].lstrip().startswith("#["):
+                header += 1  # further attributes of the same item
+        if header >= len(lines):
+            test += len(lines) - i
+            break
+        end = _item_end(lines, header, indent)
         test += end - i + 1
         i = end + 1
     return len(lines) - test, test
 
 
-def _limit_for(path: Path, limits: dict[str, int]) -> int | None:
-    limit = limits.get(path.suffix)
+def _limit_for(rel: Path, limits: dict[str, int]) -> int | None:
+    limit = limits.get(rel.suffix)
     if limit is None:
         return None
-    if path.name.upper() == "AGENTS.MD":
+    if rel.name.upper() == "AGENTS.MD":
         return AGENTS_MD_LIMIT
-    if path.name.startswith("test_") and path.suffix in (".py", ".ts"):
+    if rel.name.startswith("test_") and rel.suffix in (".py", ".ts"):
         return int(limit * TEST_FILE_FACTOR)
     return limit
 
 
-def check_file(path: Path, *, limits: dict[str, int], rust_test_lines: int) -> CheckResult:
+def check_file(path: Path, *, limits: dict[str, int], rust_test_lines: int, rel: Path | None = None) -> CheckResult:
+    """`path` is read; `rel` (default: `path`) is the project-relative path used to classify and report it."""
+    rel = rel or path
     result = CheckResult()
-    if not path.is_file() or is_skipped(path):
+    if not path.is_file() or is_skipped(rel):
         return result
     try:
         content = path.read_text(encoding="utf-8")
@@ -112,21 +140,21 @@ def check_file(path: Path, *, limits: dict[str, int], rust_test_lines: int) -> C
         return result  # binary file or unknown encoding
 
     lines = content.splitlines()
-    if path.suffix == ".sql":
+    if rel.suffix == ".sql":
         for match in FORBIDDEN_SQL_PATTERN.finditer(content):
             line_no = content.count("\n", 0, match.start()) + 1
             result.findings.append(
-                Finding(path, line_no, "forbidden-sql-pattern", f"Forbidden SQL pattern '{match.group(0)}'")
+                Finding(rel, line_no, "forbidden-sql-pattern", f"Forbidden SQL pattern '{match.group(0)}'")
             )
 
-    if path.suffix == ".rs":
+    if rel.suffix == ".rs":
         code_limit = limits.get(".rs")
         if code_limit is not None:
-            code, test = rust_line_counts(path, lines)
+            code, test = rust_line_counts(rel, lines)
             if code > code_limit or test > rust_test_lines:
                 result.findings.append(
                     Finding(
-                        path,
+                        rel,
                         0,
                         "file-too-long",
                         f"Too long ({code} code lines, limit {code_limit}; {test} test lines, limit {rust_test_lines})",
@@ -134,14 +162,14 @@ def check_file(path: Path, *, limits: dict[str, int], rust_test_lines: int) -> C
                 )
         return result
 
-    limit = _limit_for(path, limits)
+    limit = _limit_for(rel, limits)
     if limit is None:
         return result
-    if path.suffix == ".py" and PY_WARN_LINES < len(lines) < limit:
-        result.warnings.append(f"{path} has {len(lines)} lines, which is above {PY_WARN_LINES}. Consider refactoring.")
+    if rel.suffix == ".py" and PY_WARN_LINES < len(lines) < limit:
+        result.warnings.append(f"{rel} has {len(lines)} lines, which is above {PY_WARN_LINES}. Consider refactoring.")
     if len(lines) > limit:
         result.findings.append(
-            Finding(path, 0, "file-too-long", f"Too long ({len(lines)} lines, limit is {limit} for {path.suffix})")
+            Finding(rel, 0, "file-too-long", f"Too long ({len(lines)} lines, limit is {limit} for {rel.suffix})")
         )
     return result
 
@@ -152,13 +180,28 @@ def _int_table(raw: object, name: str) -> dict[str, int]:
     return {str(k): v for k, v in raw.items()}
 
 
-def load_limits(root: Path | None = None) -> tuple[dict[str, int], int]:
-    config = load_bdt_table("check_files", root)
-    limits = {**DEFAULT_LINE_LIMITS, **_int_table(config.get("line_limits", {}), "line_limits")}
-    rust_test_lines = config.get("rust_test_lines", DEFAULT_RUST_TEST_LINES)
+@dataclass(frozen=True, slots=True)
+class Config:
+    limits: dict[str, int]
+    rust_test_lines: int
+    exclude: tuple[str, ...]
+
+
+def load_config(root: Path | None = None) -> Config:
+    table = load_bdt_table("check_files", root)
+    limits = {**DEFAULT_LINE_LIMITS, **_int_table(table.get("line_limits", {}), "line_limits")}
+    rust_test_lines = table.get("rust_test_lines", DEFAULT_RUST_TEST_LINES)
     if not isinstance(rust_test_lines, int) or isinstance(rust_test_lines, bool):
         raise ValueError("[tool.bdt.check_files] rust_test_lines must be an integer")
-    return limits, rust_test_lines
+    exclude = table.get("exclude", [])
+    if not isinstance(exclude, list) or not all(isinstance(g, str) for g in exclude):
+        raise ValueError("[tool.bdt.check_files] exclude must be a list of glob strings")
+    return Config(limits, rust_test_lines, tuple(exclude))
+
+
+def load_limits(root: Path | None = None) -> tuple[dict[str, int], int]:
+    config = load_config(root)
+    return config.limits, config.rust_test_lines
 
 
 def tracked_files(root: Path) -> list[Path]:
@@ -170,14 +213,33 @@ def tracked_files(root: Path) -> list[Path]:
     return [root / name for name in done.stdout.split("\0") if name]
 
 
+def _relative(path: Path, base: Path) -> Path:
+    """`path` relative to the project folder `base`; a file outside it keeps its own spelling."""
+    try:
+        return path.resolve().relative_to(base)
+    except ValueError:
+        return path
+
+
+def _is_excluded(rel: Path, globs: tuple[str, ...]) -> bool:
+    posix = PurePosixPath(rel.as_posix())
+    return any(posix.full_match(g) for g in globs)
+
+
 def run(files: list[str], *, root: Path | None = None) -> CheckResult:
-    """Checks `files`; none given: every file git tracks below `root`."""
+    """Checks `files` (paths relative to `root`, the current directory by default); none given: every file git tracks
+    below `root`. Each file is classified by its path relative to the project folder."""
     root = root or Path.cwd()
-    limits, rust_test_lines = load_limits(root)
+    config = load_config(root)
+    base = (find_project_root(root) or root).resolve()
     paths = [Path(f) for f in files] if files else tracked_files(root)
     result = CheckResult()
     for path in paths:
-        one = check_file(path, limits=limits, rust_test_lines=rust_test_lines)
+        full = path if path.is_absolute() else root / path
+        rel = _relative(full, base)
+        if _is_excluded(rel, config.exclude):
+            continue
+        one = check_file(full, limits=config.limits, rust_test_lines=config.rust_test_lines, rel=rel)
         result.findings.extend(one.findings)
         result.warnings.extend(one.warnings)
     return result
