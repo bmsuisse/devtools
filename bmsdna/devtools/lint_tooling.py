@@ -92,6 +92,22 @@ def _check_python(pyproject_path: Path) -> list[Finding]:
     return findings
 
 
+def _runs_cargo_fmt(prek_toml: Path) -> bool:
+    """A hook entry (not a comment) running `cargo fmt` / `rustfmt`; an unparseable file counts as not running it."""
+    try:
+        with prek_toml.open("rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError:
+        return False
+    entries = (
+        str(hook.get("entry", ""))
+        for repo in data.get("repos") or []
+        for hook in repo.get("hooks") or []
+        if isinstance(hook, dict)
+    )
+    return any("cargo fmt" in entry or "rustfmt" in entry for entry in entries)
+
+
 def _check_rust(cargo_path: Path) -> list[Finding]:
     project_dir = cargo_path.parent
     try:
@@ -113,8 +129,8 @@ def _check_rust(cargo_path: Path) -> list[Finding]:
         )
 
     clippy_configured = (
-        "lints" in data
-        or "lints" in (data.get("workspace") or {})
+        "clippy" in (data.get("lints") or {})
+        or "clippy" in ((data.get("workspace") or {}).get("lints") or {})
         or any((project_dir / name).is_file() for name in ("clippy.toml", ".clippy.toml"))
     )
     if not clippy_configured:
@@ -128,17 +144,15 @@ def _check_rust(cargo_path: Path) -> list[Finding]:
         )
 
     prek_toml = project_dir / "prek.toml"
-    if prek_toml.is_file():
-        hooks = prek_toml.read_text(encoding="utf-8", errors="replace")
-        if "cargo fmt" not in hooks and "rustfmt" not in hooks:
-            findings.append(
-                Finding(
-                    prek_toml,
-                    0,
-                    "tooling-missing-prek-cargo-fmt",
-                    "prek.toml has no `cargo fmt` hook -- add a local hook running `cargo fmt --all -- --check`.",
-                )
+    if prek_toml.is_file() and not _runs_cargo_fmt(prek_toml):
+        findings.append(
+            Finding(
+                prek_toml,
+                0,
+                "tooling-missing-prek-cargo-fmt",
+                "prek.toml has no `cargo fmt` hook -- add a local hook running `cargo fmt --all -- --check`.",
             )
+        )
     return findings
 
 
@@ -161,7 +175,9 @@ def check_tooling(root: Path) -> list[Finding]:
         findings.extend(_check_python(pyproject_path))
     if cargo_path is not None:
         findings.extend(_check_rust(cargo_path))
-    manifest = pyproject_path if pyproject_path is not None else cargo_path
-    assert manifest is not None
-    findings.extend(_prek_finding(manifest.parent))
+    # each project is checked against its own prek.toml: a Rust workspace nested in a Python repo is not
+    # covered by the parent's
+    project_dirs = dict.fromkeys(m.parent for m in (pyproject_path, cargo_path) if m is not None)
+    for project_dir in project_dirs:
+        findings.extend(_prek_finding(project_dir))
     return findings

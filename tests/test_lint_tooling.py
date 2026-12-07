@@ -84,6 +84,10 @@ test = ["pytest"]
     assert check_tooling(tmp_path) == []
 
 
+_CARGO_FMT_HOOK = (
+    '[[repos]]\nrepo = "local"\n\n[[repos.hooks]]\nid = "cargo-fmt"\nentry = "cargo fmt --all -- --check"\n'
+)
+
 _RUST_CARGO = """
 [workspace]
 members = ["crates/*"]
@@ -103,7 +107,7 @@ def _rust_repo(tmp_path: Path, *, cargo: str = _RUST_CARGO, toolchain: bool = Tr
 
 
 def test_fully_configured_rust_repo_is_clean(tmp_path: Path) -> None:
-    _rust_repo(tmp_path, prek='[[repos.hooks]]\nid = "cargo-fmt"\nentry = "cargo fmt --all -- --check"\n')
+    _rust_repo(tmp_path, prek=_CARGO_FMT_HOOK)
     assert check_tooling(tmp_path) == []
 
 
@@ -120,13 +124,13 @@ def test_rust_repo_missing_everything_is_flagged(tmp_path: Path) -> None:
 
 
 def test_clippy_toml_counts_as_clippy_config(tmp_path: Path) -> None:
-    _rust_repo(tmp_path, cargo='[package]\nname = "x"\n', prek="# cargo fmt\n")
+    _rust_repo(tmp_path, cargo='[package]\nname = "x"\n', prek=_CARGO_FMT_HOOK)
     (tmp_path / "clippy.toml").write_text("msrv = '1.80'\n")
     assert check_tooling(tmp_path) == []
 
 
 def test_package_lints_table_counts_as_clippy_config(tmp_path: Path) -> None:
-    _rust_repo(tmp_path, cargo='[package]\nname = "x"\n\n[lints.clippy]\nall = "warn"\n', prek="# cargo fmt\n")
+    _rust_repo(tmp_path, cargo='[package]\nname = "x"\n\n[lints.clippy]\nall = "warn"\n', prek=_CARGO_FMT_HOOK)
     assert check_tooling(tmp_path) == []
 
 
@@ -145,6 +149,28 @@ def test_unparseable_cargo_toml_is_reported_not_raised(tmp_path: Path) -> None:
 def test_python_and_rust_repo_gets_both_checks(tmp_path: Path) -> None:
     _rust_repo(tmp_path, toolchain=False)
     _write_pyproject(tmp_path, _FULLY_CONFIGURED)
-    (tmp_path / "prek.toml").write_text("# cargo fmt\n")
+    (tmp_path / "prek.toml").write_text(_CARGO_FMT_HOOK)
     rules = {f.rule for f in check_tooling(tmp_path)}
     assert rules == {"tooling-missing-rust-toolchain"}
+
+
+def test_comment_mentioning_cargo_fmt_is_not_a_hook(tmp_path: Path) -> None:
+    _rust_repo(tmp_path, prek="# cargo fmt\n")
+    assert [f.rule for f in check_tooling(tmp_path)] == ["tooling-missing-prek-cargo-fmt"]
+
+
+def test_rustc_only_lints_do_not_count_as_clippy_config(tmp_path: Path) -> None:
+    _rust_repo(tmp_path, cargo='[workspace]\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n', prek=_CARGO_FMT_HOOK)
+    assert [f.rule for f in check_tooling(tmp_path)] == ["tooling-missing-clippy-config"]
+
+
+def test_nested_rust_workspace_needs_its_own_prek_toml(tmp_path: Path) -> None:
+    _write_pyproject(tmp_path, _FULLY_CONFIGURED)
+    (tmp_path / "prek.toml").write_text("")
+    (tmp_path / ".git").mkdir()
+    rust = tmp_path / "native"
+    rust.mkdir()
+    (rust / "Cargo.toml").write_text(_RUST_CARGO)
+    (rust / "rust-toolchain.toml").write_text("[toolchain]\nchannel = 'stable'\n")
+    findings = check_tooling(rust)
+    assert [(f.rule, f.path) for f in findings] == [("tooling-missing-prek", rust)]
