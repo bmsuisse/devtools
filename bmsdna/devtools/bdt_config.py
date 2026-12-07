@@ -3,7 +3,8 @@ directory the same way `git` looks for `.git`, so it works from any subdirectory
 walk stops at the repository root (the first directory holding a `.git` dir or file), so a submodule
 or nested repo never picks up the config of the repo that contains it.
 
-Where the tables live, per directory (the first file that exists decides the project root):
+Where the tables live, per directory (the nearest directory with a `pyproject.toml`, a `bdt.toml` or a `Cargo.toml` carrying
+`bdt` metadata is the project root; failing that, the nearest Cargo workspace / repo root):
 
 - `pyproject.toml`: `[tool.bdt.<key>]`
 - `bdt.toml`: `[<key>]` (the same tables without the `tool.bdt` prefix; for repos with no `pyproject.toml`)
@@ -70,17 +71,24 @@ def find_cargo_manifest(start: Path | None = None) -> Path | None:
 
 
 def find_project_root(start: Path | None = None) -> Path | None:
-    """The folder holding the nearest `pyproject.toml`, `bdt.toml` or Cargo project root, or None."""
+    """The folder holding the nearest `pyproject.toml`, `bdt.toml` or `Cargo.toml` with `bdt` metadata; failing that
+    the nearest Cargo project root (workspace or repo root). A bare Cargo workspace never hides the config of a
+    Python project around it (a PyO3 `native/` folder), but is the root of a Rust-only repo."""
     start = start or Path.cwd()
+    cargo_root: Path | None = None
     for directory in (start, *start.parents):
         if (directory / "pyproject.toml").is_file() or (directory / "bdt.toml").is_file():
             return directory
         cargo = directory / "Cargo.toml"
-        if cargo.is_file() and _is_cargo_project_root(directory, _probe_toml(cargo)):
-            return directory
+        if cargo.is_file():
+            data = _probe_toml(cargo)
+            if _cargo_bdt(data):
+                return directory
+            if cargo_root is None and _is_cargo_project_root(directory, data):
+                cargo_root = directory
         if (directory / ".git").exists():
-            return None
-    return None
+            break
+    return cargo_root
 
 
 def load_bdt_table(key: str, start: Path | None = None) -> dict:

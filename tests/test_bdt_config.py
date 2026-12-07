@@ -109,3 +109,22 @@ def test_pyproject_wins_over_bdt_toml_and_cargo_for_the_same_key(tmp_path) -> No
     assert load_bdt_table("ado", tmp_path) == {"board": "py"}
     assert load_bdt_table("pr", tmp_path) == {"long_lived_branches": ["x"]}
     assert load_bdt_table("github", tmp_path) == {"board": "gh"}
+
+
+def test_bare_cargo_workspace_does_not_hide_the_python_projects_config(tmp_path) -> None:
+    (tmp_path / ".git").mkdir()
+    write_pyproject(tmp_path, "[tool.bdt.ci.plan]\n")
+    native = tmp_path / "native"
+    native.mkdir()
+    (native / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/*']\n")
+    assert find_project_root(native) == tmp_path
+    assert load_bdt_table("ci", native) == {"plan": {}}
+
+
+def test_cargo_bdt_metadata_in_a_nested_workspace_wins_over_the_outer_pyproject(tmp_path) -> None:
+    (tmp_path / ".git").mkdir()
+    write_pyproject(tmp_path, "[tool.bdt.ado]\nboard = 'py'\n")
+    native = tmp_path / "native"
+    native.mkdir()
+    (native / "Cargo.toml").write_text("[workspace.metadata.bdt.ado]\nboard = 'rust'\n")
+    assert load_bdt_table("ado", native) == {"board": "rust"}
