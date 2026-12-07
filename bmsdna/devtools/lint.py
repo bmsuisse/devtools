@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from bmsdna.devtools.bdt_config import find_pyproject, load_bdt_table
+from bmsdna.devtools.bdt_config import find_project_root, load_bdt_table
 from bmsdna.devtools.lint_findings import Finding, render_findings
 from bmsdna.devtools.lint_models import (
     DEFAULT_ALLOWED_SUBDIRS,
@@ -131,8 +131,7 @@ def run(paths: list[str], *, root: Path | None = None, skip_tooling_check: bool 
     allowed_subdirs = frozenset(config.get("pydantic_allowed_subdirs", list(DEFAULT_ALLOWED_SUBDIRS)))
     api_dir_names = frozenset(config.get("pydantic_api_dir_names", list(DEFAULT_API_DIR_NAMES)))
 
-    pyproject_path = find_pyproject(root)
-    repo_root = pyproject_path.parent if pyproject_path else root
+    repo_root = find_project_root(root) or root
 
     ts_exclude_globs = [str(g) for g in config.get("ts_exclude_globs", []) or []]
     ts_markers = DEFAULT_NON_JSON_MARKERS + tuple(str(m) for m in config.get("ts_non_json_markers", []) or [])

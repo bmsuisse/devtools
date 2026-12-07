@@ -27,7 +27,7 @@ from pathlib import Path
 
 import tomli_w
 
-from bmsdna.devtools.bdt_config import find_pyproject, load_bdt_table
+from bmsdna.devtools.bdt_config import find_project_root, load_bdt_table
 
 SCAN_SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".vue"}
 JINJA_SUFFIXES = {".jinja2", ".j2", ".html"}
@@ -59,8 +59,7 @@ class Config:
 
 
 def load_config(start: Path | None = None) -> Config:
-    pyproject = find_pyproject(start)
-    root = pyproject.parent if pyproject else (start or Path.cwd())
+    root = find_project_root(start) or (start or Path.cwd())
     table = load_bdt_table("translate", start)
 
     def paths(key: str) -> list[Path]:
