@@ -5,7 +5,7 @@ description: >
   commands or repo-local scripts for: checking PR build/check status, creating
   a PR, creating a git worktree, committing and pushing files (with pre-flight
   checks), claiming an issue / work item (`bdt issue take`), showing an issue / work item and linking it to a parent / blockers (`bdt issue show`, `--parent`, `--blocked-by`, `--iteration`), finding issues addressed to you (`bdt issue search --for-me`), finding work items filed by business users (`bdt issue search --business-user`), waiting for / following issue comments (`bdt issue watch [--follow]`), a one-shot PR summary
-  (`bdt pr info`: link, build state, closed issues), querying Azure logs, and static checks (`bdt lint`: SQL/psycopg/arrowbricks rules, pydantic placement, tooling; `bdt dead-code`:
+  (`bdt pr info`: link, build state, closed issues), querying Azure logs, and static checks (`bdt lint`: SQL/psycopg/arrowbricks rules, pydantic placement, tooling; `bdt check-files`: file-size limits and forbidden SQL joins; `bdt dead-code`:
   unreferenced .sql files and backend routes nothing calls), listing which env vars a repo defines (`bdt env get-keys`, names only). `bdt pr *` works against both Azure DevOps
   and GitHub — it auto-detects which one from the `origin` remote. Trigger
   whenever the user asks to check a build/PR status, create a PR, make a
@@ -272,6 +272,9 @@ tables in `bdt.toml` (as `[<key>]`) or in `Cargo.toml` (as `[workspace.metadata.
 ## Static checks
 
 - `bdt lint [paths]` -- SQL/psycopg rules (`.execute()`, pgdevkit `fetch_*`/`execute`, `PostgresJsonResponse`, arrowbricks `execute_streamed`/`query_agent`/`stream_query_json`, and your own helpers listed in `[tool.bdt.lint] sql_functions` -- their first parameter must be the SQL; all with the same rules, Databricks SQL included: non-trivial SQL lives in a `.sql` file), pydantic-model placement, hand-wired HTTP in TypeScript, baseline tooling.
+- `bdt check-files [files]` -- per-extension line limits (Rust: 1000 code lines plus 2000 test lines, `#[cfg(test)]` and
+  `tests/` counted as tests) and no `RIGHT JOIN` / `JOIN LATERAL` / `CROSS APPLY` in `.sql`; the prek hook runs it, limits
+  in `[tool.bdt.check_files]`. Split a file that's too long, don't raise the limit to get green.
 - `uv run bdt dead-code` -- dead code a linter can't see, configured under `[tool.bdt.dead_code]` in pyproject.toml:
   `.sql` files no Python code loads (`sql_roots`) and FastAPI routes that neither non-generated frontend code nor a
   `url_for(...)` call uses (`[[tool.bdt.dead_code.apps]]`: app or openapi file, frontends, excludes, optional `baseline`;

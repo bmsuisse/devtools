@@ -40,6 +40,7 @@ from bmsdna.devtools import (
 )
 from bmsdna.devtools import api_usage as api_usage_mod
 from bmsdna.devtools import business_user as business_user_mod
+from bmsdna.devtools import check_files as check_files_mod
 from bmsdna.devtools import ci_warnings as ci_warnings_mod
 from bmsdna.devtools import cleanup_claude as cleanup_claude_mod
 from bmsdna.devtools import cleanup_scan as cleanup_scan_mod
@@ -2243,6 +2244,27 @@ def lint(
     """
     result = lint_mod.run(paths or [], skip_tooling_check=no_tooling_check)
     raise typer.Exit(lint_mod.print_report(result))
+
+
+@app.command("check-files")
+def check_files(
+    files: list[str] = typer.Argument(
+        None,
+        help="Files to check, e.g. the staged-file list of a prek hook (default: every file git tracks below the "
+        "current directory).",
+    ),
+) -> None:
+    """File-size and forbidden-SQL guard (replaces the `scripts/check_files.py` of the prek skill): per-extension line
+    limits (Rust: code lines and test lines are counted separately, 1000 + 2000 by default) and no RIGHT JOIN /
+    JOIN LATERAL / CROSS APPLY in `.sql` files. Lock files and generated code are skipped. Limits are configurable under
+    `[tool.bdt.check_files]` (`line_limits`, `rust_test_lines`). Exit 0 clean, 1 findings, 2 invalid configuration.
+    """
+    try:
+        result = check_files_mod.run(files or [])
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"bdt check-files: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    raise typer.Exit(check_files_mod.print_report(result))
 
 
 @app.command("dead-code")

@@ -1320,6 +1320,48 @@ already pulled in transitively via `pgdevkit[db]`, but declared explicitly as
 the `bmsdna-devtools[lint]` extra; a clear install hint is printed (not a raw
 `ImportError`) if it's ever missing.
 
+## `bdt check-files`
+
+The file-size and forbidden-SQL guard that used to be copied into every repo as `scripts/check_files.py` (the `prek`
+skill): per-extension line limits and no `RIGHT JOIN` / `JOIN LATERAL` / `CROSS APPLY` in `.sql` files.
+
+```bash
+bdt check-files                    # every file git tracks below the current directory
+bdt check-files a.py b.rs          # only these files, e.g. the staged-file list of a prek hook
+```
+
+Exit 0 clean, 1 findings (`file-too-long`, `forbidden-sql-pattern`), 2 invalid configuration. Lock files (`*.lock`,
+`*.lock.json`) and generated code (`*.generated.*`, `*.gen.*`, a `generated/` folder) are skipped.
+
+| Extension | Limit (lines) |
+| --- | --- |
+| `.py` | 1200 (a warning above 600) |
+| `.ts` | 600 |
+| `.tsx`, `.vue` | 900 |
+| `.sql`, `.md` | 1200, 1000 |
+| `.sh` | 100 |
+| `.rs` | 1000 code lines **plus** 2000 test lines |
+
+`test_*.py` / `test_*.ts` may be 50% longer, `AGENTS.md` is limited to 1000. In Rust, test lines are counted
+separately: every `#[cfg(test)]` item (up to the closing brace at the attribute's own indentation, so rustfmt layout is
+assumed; `#[cfg(test)] mod tests;` counts its two lines) and a whole file under `tests/` or named `*_test.rs` /
+`*_tests.rs`. Override the limits per repo (`[tool.bdt.check_files]`, or `[check_files]` in `bdt.toml`,
+`[workspace.metadata.bdt.check_files]` in `Cargo.toml`); extensions you don't list keep their defaults:
+
+```toml
+[tool.bdt.check_files]
+line_limits = { ".py" = 1500 }
+rust_test_lines = 2000
+exclude = ["_migrate/**", "**/legacy.py"]   # globs relative to the project folder: legacy or vendored code
+```
+
+Files are classified by their path relative to the project folder (the one with the `pyproject.toml` / `bdt.toml` /
+workspace `Cargo.toml`), so a checkout under a folder called `tests` or `generated` is not special. The Rust boundary of a
+`#[cfg(test)]` item is a one-line item (`fn helper() {}`, `use a::b;`, `mod tests;`) or the first following line that starts
+with a closing bracket at the attribute's own indentation (`}`, `};`, `];`), which is where rustfmt puts it.
+
+As a prek hook: `{ id = "check-files", name = "Check File Quality", language = "system", entry = "uv run bdt check-files", types_or = ["sql", "python", "rust", "ts", "vue", "shell", "markdown"] }`.
+
 ## `bdt dead-code`
 
 Dead code a linter can't see, in one command and one config table, `[tool.bdt.dead_code]`:
