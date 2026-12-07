@@ -1,6 +1,7 @@
 """Which tests does this CI run execute? Pure decision logic behind `bdt ci plan` (I/O lives in `ci_plan_env`).
 
-Configured under `[tool.bdt.ci.plan]` in pyproject.toml (the table must exist, even if empty; everything is optional):
+Configured under `[tool.bdt.ci.plan]` in pyproject.toml (`[ci.plan]` in bdt.toml, `[workspace.metadata.bdt.ci.plan]` in
+Cargo.toml for a Rust project; the table must exist, even if empty; everything is optional):
 
     [tool.bdt.ci.plan]
     on_missing = "infer"            # PR without a usable label: "infer" from the changed files (default) or "fail"
@@ -18,7 +19,7 @@ Configured under `[tool.bdt.ci.plan]` in pyproject.toml (the table must exist, e
     [tool.bdt.ci.plan.paths]        # non-test files an area owns: changing them infers that area, not everything
     infra = ["infra/**"]            # built-in default when the repo has an infra/ folder (areas may have no tests)
 
-Monorepo: run the command in the project's folder (the one with the pyproject.toml). Changed files are matched relative
+Monorepo: run the command in the project's folder (the one with the pyproject.toml / bdt.toml / workspace Cargo.toml). Changed files are matched relative
 to that folder, so a file outside it is a `../` path: own it with `paths` (`infra = ["../infra/**"]`) or ignore it with
 `non_code` (`["../other-app/**"]`); any other file outside it (a shared folder) still selects everything.
 
@@ -48,7 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from bmsdna.devtools.bdt_config import find_pyproject, load_bdt_table
+from bmsdna.devtools.bdt_config import find_project_root, load_bdt_table
 
 Kind = Literal["full", "none", "areas", "error"]
 OnMissing = Literal["infer", "fail"]
@@ -223,10 +224,10 @@ def _translations_file(start: Path | None) -> str | None:
 
 
 def load_plan_config(start: Path | None = None) -> PlanConfig | None:
-    """`[tool.bdt.ci.plan]`, or None when the table is absent (the feature is opt-in per repo)."""
+    """`[tool.bdt.ci.plan]` (`[ci.plan]` in bdt.toml, `[workspace.metadata.bdt.ci.plan]` in Cargo.toml), or None when the table is absent (the feature is opt-in per repo)."""
     raw = load_bdt_table("ci", start).get("plan")
-    pyproject = find_pyproject(start)
-    if not isinstance(raw, dict) or pyproject is None:
+    project_root = find_project_root(start)
+    if not isinstance(raw, dict) or project_root is None:
         return None
     on_missing = raw.get("on_missing", "infer")
     if on_missing not in ("infer", "fail"):
@@ -238,14 +239,14 @@ def load_plan_config(start: Path | None = None) -> PlanConfig | None:
     if not isinstance(paths_raw, dict):
         raise ValueError("[tool.bdt.ci.plan.paths] must be a table of glob lists")
     paths = {str(area): _strings(globs, f"paths.{area}") for area, globs in paths_raw.items()}
-    if (pyproject.parent / "infra").is_dir():
+    if (project_root / "infra").is_dir():
         paths.setdefault(INFRA_AREA, ("infra/**",))
     non_code = _strings(raw.get("non_code", []), "non_code")
     release_branches = _strings(raw.get("release_branches", list(DEFAULT_RELEASE_BRANCHES)), "release_branches")
     if translations := _translations_file(start):
         non_code += (glob.escape(translations),)
     config = PlanConfig(
-        root=pyproject.parent,
+        root=project_root,
         tiers=tuple(_tier(name, t) for name, t in tiers_raw.items()),
         on_missing=on_missing,
         non_code=non_code,

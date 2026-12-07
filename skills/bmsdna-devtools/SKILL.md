@@ -10,12 +10,15 @@ description: >
   and GitHub — it auto-detects which one from the `origin` remote. Trigger
   whenever the user asks to check a build/PR status, create a PR, make a
   worktree, commit changes, fetch/tail application logs, lint a repo, find dead API routes /
-  unused .sql files, find out which environment variables exist, or start working on / take an issue ("work on issue #N"), in a repo that has
+  unused .sql files, find out which environment variables exist, or start working on / take an issue ("work on issue #N"), in a Python, TypeScript or Rust (Cargo) repo that has
   bmsdna-devtools installed (check for `bdt` on PATH, or `bmsdna-devtools` in
   pyproject.toml, before assuming it applies).
 ---
 
 # bmsdna-devtools — shared BMS developer tooling
+
+Rust repos are supported like Python and TypeScript ones: `bdt` config needs no `pyproject.toml` (see
+[Rust projects](#rust-projects)).
 
 A single `bdt` CLI replacing the near-duplicate `get_pr_build.py`,
 `commit.py`, and `just worktree`/`just pr-main` recipes that used to be
@@ -250,6 +253,21 @@ if a pre-commit hook reformats files. Pass `--json` when calling
 programmatically from an agent loop — the schema is documented in
 `bdt commit --help`. Pass `--subrepo database` (repeatable) for repos that
 vendor a git submodule under that path.
+
+## Rust projects
+
+A repo with a `Cargo.toml` and no `pyproject.toml` works with every `bdt` command. Put the `[tool.bdt.<key>]`
+tables in `bdt.toml` (as `[<key>]`) or in `Cargo.toml` (as `[workspace.metadata.bdt.<key>]`, or
+`[package.metadata.bdt.<key>]` in a single crate); pyproject wins if a directory has several. Do **not** create a
+`pyproject.toml` just for `bdt` in a Rust repo. From a member crate the lookup walks up to the workspace root.
+
+- `bdt ci plan`: Rust tests are `test_files = ["*.rs"]` on a tier (`[workspace.metadata.bdt.ci.plan.tiers.unit]`,
+  `dir = "tests/unit"`); the sub-folders of `dir` are the areas.
+- `bdt lint`: the tooling check asks a Rust repo for `rust-toolchain.toml`, clippy config (`[workspace.lints]` /
+  `[lints]` / `clippy.toml`) and a `cargo fmt` hook in `prek.toml`, not for `ty`/`ruff`/`pytest`. Fix those findings
+  rather than passing `--no-tooling-check`. The SQL / pydantic / hand-wired HTTP rules, `bdt dead-code` and
+  `bdt find-injection` only read `.py`/`.ts` files.
+- `bdt deps` reads `Cargo.lock`; `bdt cleanup` covers cargo/sccache/rustup caches and stale `target/`.
 
 ## Static checks
 

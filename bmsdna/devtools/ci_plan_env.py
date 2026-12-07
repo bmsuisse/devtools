@@ -113,7 +113,7 @@ def _git(
 
 def relative_to_root(files: list[str], root: Path) -> list[str]:
     """Git lists paths relative to the repository root, the plan config (`dir`, `paths`, `non_code`) and the paths it
-    outputs are relative to the folder of the pyproject.toml. They are the same thing unless the project lives in a
+    outputs are relative to the project folder (the one with the pyproject.toml, bdt.toml or workspace Cargo.toml). They are the same thing unless the project lives in a
     sub-folder of a monorepo: then a file of the project is listed relative to it (`backend/app.py`) and one outside it
     keeps its place as a `../` path (`../infra/main.bicep`), which the config can match like any other path.
     The project's own prefix comes from git (`--show-prefix`) and is cut from git's own spelling of each path: no
@@ -224,7 +224,7 @@ def run(
         log(
             ado,
             "error",
-            "no [tool.bdt.ci.plan] table in pyproject.toml (an empty table selects the defaults)",
+            "no [tool.bdt.ci.plan] table in pyproject.toml ([ci.plan] in bdt.toml, [workspace.metadata.bdt.ci.plan] in Cargo.toml; an empty table selects the defaults)",
         )
         return 2
     dry_run = bool(source and target)

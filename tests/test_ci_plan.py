@@ -105,6 +105,28 @@ def test_empty_table_uses_default_tiers(tmp_path) -> None:
     assert config.on_missing == "infer"
 
 
+def test_rust_workspace_plans_tests_from_cargo_metadata(tmp_path) -> None:
+    """A Rust repo has no pyproject.toml: the plan lives in `[workspace.metadata.bdt.ci.plan]` and `test_files` names
+    the Rust test sources (`tests/<area>/*.rs` integration tests)."""
+    (tmp_path / "Cargo.toml").write_text(
+        "[workspace]\nmembers = ['crates/*']\n\n"
+        "[workspace.metadata.bdt.ci.plan.tiers.unit]\ndir = 'tests/unit'\ntest_files = ['*.rs']\n"
+    )
+    (tmp_path / "tests" / "unit" / "parser").mkdir(parents=True)
+    (tmp_path / "tests" / "unit" / "parser" / "basic.rs").write_text("#[test] fn t() {}\n")
+    config = load_plan_config(tmp_path)
+    assert config is not None
+    assert config.root == tmp_path
+    assert config.tiers[0].areas(tmp_path) == ["parser"]
+
+
+def test_bdt_toml_plan_for_a_repo_without_pyproject(tmp_path) -> None:
+    (tmp_path / "bdt.toml").write_text("[ci.plan]\n")
+    config = load_plan_config(tmp_path)
+    assert config is not None
+    assert [t.name for t in config.tiers] == ["unit", "e2e"]
+
+
 @pytest.mark.parametrize(
     "body",
     [

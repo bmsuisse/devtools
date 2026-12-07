@@ -61,7 +61,7 @@ from bmsdna.devtools import pull as pull_mod
 from bmsdna.devtools import translate as translate_mod
 from bmsdna.devtools import worktree as worktree_mod
 from bmsdna.devtools.ado_auth import AdoAuthError, ado_session, auth_header
-from bmsdna.devtools.bdt_config import find_pyproject, load_bdt_table
+from bmsdna.devtools.bdt_config import find_project_root, load_bdt_table
 from bmsdna.devtools.cli_tools import (
     CLI_TIMEOUT_SECS,
     EXIT_WAIT_TIMEOUT,
@@ -2266,8 +2266,7 @@ def dead_code(
     tests never count as callers. Exit 0 clean, 1 findings, 2 setup error.
     """
     root = Path.cwd()
-    pyproject = find_pyproject(root)
-    repo_root = pyproject.parent if pyproject else root
+    repo_root = find_project_root(root) or root
     try:
         findings = dead_code_mod.run(
             load_bdt_table("dead_code", root), repo_root=repo_root, only=only or [], update_baseline=update_baseline

@@ -25,6 +25,8 @@ Auth:
 - **Azure (`bdt logs *`)**: the same `DefaultAzureCredential`, against ARM / Application Insights;
   `AZURE_SUBSCRIPTION_ID` selects the subscription, else the only enabled one is used.
 
+Python, TypeScript and Rust repos are all supported: see [Rust projects](#rust-projects).
+
 Works on Windows: output is decoded as UTF-8 rather than
 relying on the console's default codepage, and file arguments accept either
 slash style.
@@ -38,6 +40,38 @@ uv tool install bmsdna-devtools
 Or as a project dependency: `uv add bmsdna-devtools`.
 
 Optional extras: `bmsdna-devtools[lint]` (`bdt lint` SQL rules), `bmsdna-devtools[usage]` (`bdt usage`, below).
+
+## Rust projects
+
+Rust is a first-class citizen: nothing in `bdt` needs a `pyproject.toml`.
+
+- **Configuration** — every `[tool.bdt.<key>]` table has two Rust-friendly homes, so a Rust repo never needs a
+  Python manifest just to configure `bdt`. Per directory they are read in this order, the first one that defines
+  the key wins:
+
+  | File | Table for `ci.plan` (the same for every key) |
+  | --- | --- |
+  | `pyproject.toml` | `[tool.bdt.ci.plan]` |
+  | `bdt.toml` | `[ci.plan]` |
+  | `Cargo.toml` | `[workspace.metadata.bdt.ci.plan]` (or `[package.metadata.bdt.ci.plan]` in a single crate) |
+
+  The walk up from the current directory stops at a workspace root, a `Cargo.toml` carrying `bdt` metadata, the
+  repository root or any `pyproject.toml` / `bdt.toml`: a member crate's own `Cargo.toml` never hides the
+  workspace above it, so `bdt` works from `crates/foo/src` too.
+- **`bdt ci plan`** — tiers pick their test sources with `test_files` (default `test_*.py`), so Rust integration
+  tests are `test_files = ["*.rs"]` with one folder per area under `tests/<tier>/`:
+
+  ```toml
+  [workspace.metadata.bdt.ci.plan.tiers.unit]
+  dir = "tests/unit"
+  test_files = ["*.rs"]
+  ```
+- **`bdt lint`** — the tooling check (above) asks a Rust repo for `rust-toolchain.toml`, clippy config and a
+  `cargo fmt` prek hook instead of `ty`/`ruff`/`pytest`.
+- **`bdt deps`** — reads `Cargo.lock` (crates.io), see [`bdt deps`](#bdt-deps-affected--bdt-deps-advisories--bdt-deps-cooldown).
+- **`bdt cleanup`** — cargo / sccache / rustup caches and stale `target/` directories (next to a `Cargo.toml`).
+- **Not Python-only anymore, but still Python/TypeScript-specific**: the SQL, pydantic and hand-wired HTTP rules of
+  `bdt lint`, `bdt dead-code` and `bdt find-injection` only read `.py` / `.ts` files.
 
 ## `bdt pr status`
 
@@ -1257,9 +1291,13 @@ legitimate exception, put a comment on (or right above) the line:
 // bdt-lint: ignore ts-handwired-http -- websocket handshake, not in the schema
 ```
 
-**Tooling config** — the repo must declare `ty`, `ruff` and `pytest` as
+**Tooling config** — a Python repo must declare `ty`, `ruff` and `pytest` as
 dependencies, have `pytest` configured (`[tool.pytest.ini_options]` or a
 `pytest.ini`/`setup.cfg`), and have a `prek.toml` (see the `prek` skill).
+A Rust repo (a `Cargo.toml` that is the workspace root, carries `bdt` metadata or sits at the repo root) must pin its
+toolchain (`rust-toolchain.toml`), configure clippy (`[workspace.lints]` / `[lints]` in `Cargo.toml`, or a
+`clippy.toml`) and run `cargo fmt` from its `prek.toml`; it is not asked for `ty`/`ruff`/`pytest`. A repo with both
+(PyO3 / maturin) gets both sets of checks.
 Never a hard block — bypass it for one run with `--no-tooling-check`, or
 permanently for the repo via `pyproject.toml`:
 
