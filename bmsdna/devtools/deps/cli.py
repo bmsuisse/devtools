@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from bmsdna.devtools.deps import heavy as heavy_mod
 from bmsdna.devtools.deps.advisories import DEFAULT_COOLDOWN_DAYS, ScanResult, scan
 from bmsdna.devtools.deps.cooldown import CooldownResult, changed_packages, check
+from bmsdna.devtools.deps.install_cmd import parse_spec
 from bmsdna.devtools.deps.lockfiles import (
     LockedPackage,
     LockfileContent,
@@ -239,3 +242,75 @@ def cooldown(
     if result.incomplete:
         raise typer.Exit(EXIT_INCOMPLETE)
     raise typer.Exit(EXIT_FOUND if result.young else 0)
+
+
+@deps_app.command("heavy")
+def heavy(
+    packages: Annotated[
+        list[str] | None, typer.Argument(help="Package specs to check, e.g. `torch` or `vite@6.0.0` (see --ecosystem).")
+    ] = None,
+    ecosystem: Annotated[
+        str, typer.Option("--ecosystem", help="PyPI, npm or crates.io: where PACKAGES come from.")
+    ] = "PyPI",
+    max_packages: Annotated[
+        int, typer.Option("--max-packages", help="Heavy above this many packages in the resolved tree.")
+    ] = heavy_mod.MAX_PACKAGES,
+    max_crates: Annotated[
+        int, typer.Option("--max-crates", help="Heavy above this many crates (crates.io: no wheels, all is compiled).")
+    ] = heavy_mod.MAX_CRATES,
+    features: Annotated[
+        list[str] | None,
+        typer.Option("--features", "-F", help="crates.io: features to enable, repeatable or comma separated."),
+    ] = None,
+    no_default_features: Annotated[
+        bool, typer.Option("--no-default-features", help="crates.io: turn the default features off.")
+    ] = False,
+    max_mb: Annotated[
+        float, typer.Option("--max-mb", help="Heavy above this many MB of artifacts in the resolved tree.")
+    ] = heavy_mod.MAX_MB,
+    hook: Annotated[
+        bool,
+        typer.Option(
+            "--hook",
+            help="Claude Code PreToolUse hook: read the hook JSON from stdin, answer `ask` for a heavy install. Always exit 0.",
+        ),
+    ] = False,
+) -> None:
+    """Is a package a fat dependency (known giant, dataframe library DuckDB should replace, more than --max-packages
+    packages or --max-mb MB)? Public registries only, internal packages are skipped, failures read as "not known to
+    be heavy". Exit 0 none is heavy, 1 one is, 2 setup error. Meant for agents: an install of such a package is the
+    user's decision (`bdt deps heavy --hook` is wired into the skills repo's coding plugin)."""
+    if hook:
+        try:
+            payload = sys.stdin.read()
+        except OSError, ValueError:  # a hook never fails its tool call
+            return
+        answer = heavy_mod.run_hook(payload)
+        if answer:
+            typer.echo(answer)
+        return
+    if ecosystem not in ("PyPI", "npm", "crates.io"):
+        typer.echo("bdt deps: --ecosystem must be PyPI, npm or crates.io", err=True)
+        raise typer.Exit(EXIT_SETUP)
+    if not packages:
+        typer.echo("bdt deps heavy: give at least one package (or --hook)", err=True)
+        raise typer.Exit(EXIT_SETUP)
+    eco: heavy_mod.Ecosystem = "npm" if ecosystem == "npm" else "crates.io" if ecosystem == "crates.io" else "PyPI"
+    feature_names = tuple(f for item in features or [] for f in item.split(",") if f)
+    registry = heavy_mod.PublicRegistry()
+    limits = heavy_mod.Limits(max_packages=max_packages, max_mb=max_mb, max_crates=max_crates)
+    any_heavy = False
+    for spec in packages:
+        install = parse_spec(eco, spec)
+        if install is not None and eco == "crates.io":
+            install = dataclasses.replace(install, features=feature_names, default_features=not no_default_features)
+        if install is None:
+            typer.echo(f"{spec}: not a registry package, skipped")
+            continue
+        verdict = heavy_mod.assess(install, registry, limits)
+        if verdict is None:
+            typer.echo(f"{install.name}: unknown (internal, not on the public registry, or offline)")
+            continue
+        any_heavy = any_heavy or verdict.heavy
+        typer.echo(f"{'HEAVY ' if verdict.heavy else 'ok    '}{verdict.summary}")
+    raise typer.Exit(EXIT_FOUND if any_heavy else 0)

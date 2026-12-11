@@ -1506,6 +1506,44 @@ up. `--exempt NAME` (repeatable, `group:artifact` for Maven) lets one package th
 security fix younger than the cooldown, as for uv and bun. Exit 0 none inside the cooldown (or all exempt), 1 a version
 inside it, 2 setup error, 3 a release time could not be read; a version without a public release time is listed, not failed.
 
+## `bdt deps heavy`
+
+Fat dependencies are the user's decision, not an agent's. `bdt deps heavy PACKAGE...` (`--ecosystem PyPI|npm|crates.io`)
+says whether a package is heavy: a known giant (torch, tensorflow, electron, bevy, ...), a dataframe library DuckDB should
+replace (pandas, polars, modin), or a resolved tree of more than `--max-packages` (30) packages / `--max-mb` (150) MB of
+artifacts. Rust has no wheels, everything is compiled, so a crate is judged by its crate count alone (`--max-crates`, 150).
+Exit 0 none is heavy, 1 one is, 2 setup error.
+
+```bash
+bdt deps heavy torch pandas fastapi          # HEAVY torch ..., HEAVY pandas: DuckDB ..., ok fastapi: about 11 packages, 3 MB
+bdt deps heavy --ecosystem npm react-scripts
+bdt deps heavy --ecosystem crates.io reqwest --no-default-features -F rustls-tls,json   # features change the tree
+```
+
+`--hook` is a Claude Code `PreToolUse` hook (the skills repo's `coding` plugin wires it up): it reads the hook JSON on
+stdin and answers `permissionDecision: ask` when a Bash command (`uv add`, `uv pip install`, `uv run --with`, `pip install`,
+`bun|npm|pnpm|yarn add|install`, `bunx|npx`, `cargo add|install`) or an edit of `package.json` / `pyproject.toml` /
+`requirements*.txt` / `Cargo.toml` adds a heavy package, so the user sees the numbers and confirms. Only what is **new** is
+looked at: a package already named in the nearest manifest is skipped, and a manifest edit is compared with the file before
+it. It always exits 0 and prints nothing when there is no opinion.
+
+- **Always asked, with a reason** (static lists in `deps/heavy.py`): NiceGUI (build a real React app with `init-app-stack`),
+  langchain / langgraph and their family (we prefer pydantic-ai), pdfjs-dist / react-pdf (render PDFs on the server with
+  Typst), docling, and crates that compile C/C++ (`duckdb` with `bundled`, `openssl` with `vendored`, `v8`, `rdkafka`, ...).
+- **Skipped without a lookup:** the stack `init-app-stack` installs plus what the owner approved (pydantic-ai, fastmcp,
+  azure-monitor-opentelemetry, react-native) (`APPROVED`), our own packages (`bmsdna-*`, `@bmsuisse/*`,
+  ...), and common packages measured light (`KNOWN_LIGHT`; not when the spec has extras such as `uvicorn[standard]`).
+- **PyPI** trees are resolved with `uv pip compile` on public PyPI (every configured index is ignored); **npm** trees are
+  walked through registry.npmjs.org with every range read as "latest", so those numbers are an estimate; **crates.io** trees
+  come from `cargo tree -e normal,build` on a throwaway crate declared the way `cargo add` would (version, `--features`,
+  `--no-default-features`), host target only; skipped when cargo is configured with a source replacement or a private
+  registry (the names would go there, not to crates.io). The crate count does not see native builds (a bundled `duckdb`, `ring`).
+- Package names go to these public registries only (what installing a public package does anyway). npm scopes mapped to a
+  registry in a project or user `.npmrc` / `bunfig.toml` are never looked up; a private package that is none of the skipped
+  kinds still has its name sent there (it does not exist on them).
+- Offline, a timeout (the whole check is capped at 18 s; a typical package takes under a second), an unknown package or bad
+  hook input means "not known to be heavy", never a block.
+
 `advisories` queries [OSV](https://osv.dev) (GHSA, PYSEC and the OpenSSF `MAL-` malicious-package advisories) and the
 CISA KEV feed, groups aliases (GHSA = PYSEC = CVE) and reports per locked package one status. The maintenance skill's
 cooldown exception flow (`references/audit.md`) acts on it:

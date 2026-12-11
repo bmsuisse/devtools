@@ -1,0 +1,60 @@
+import pytest
+
+from bmsdna.devtools.deps.install_cmd import Install, installs
+
+
+def names(command: str) -> list[tuple[str, str]]:
+    return [(i.ecosystem, i.name) for i in installs(command)]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("uv add Foo_Bar[extra]>=1 baz", [("PyPI", "foo-bar"), ("PyPI", "baz")]),
+        ("uv add --dev pytest", [("PyPI", "pytest")]),
+        ("uv pip install requests", [("PyPI", "requests")]),
+        ("pip install requests", [("PyPI", "requests")]),
+        ("python3 -m pip install requests", [("PyPI", "requests")]),
+        ("uv run --with rich python x.py", [("PyPI", "rich")]),
+        ("uvx --with=rich ruff", [("PyPI", "rich")]),
+        ("bun add -d vite @scope/pkg@1.2.3", [("npm", "vite"), ("npm", "@scope/pkg")]),
+        ("npm install --save left-pad", [("npm", "left-pad")]),
+        ("pnpm add react", [("npm", "react")]),
+        ("bunx puppeteer browsers install chrome", [("npm", "puppeteer")]),
+        ("npx -y cowsay hi", [("npm", "cowsay")]),
+        ("cd app && FOO=1 bun install zod && bun run build", [("npm", "zod")]),
+        ("if true; then uv add x; fi", [("PyPI", "x")]),
+        ("timeout 30 pip install requests", [("PyPI", "requests")]),
+    ],
+)
+def test_finds_installed_packages(command: str, expected: list[tuple[str, str]]) -> None:
+    assert names(command) == expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv sync",
+        "bun install",
+        "pip install -r requirements.txt",
+        "uv pip install -r requirements.txt -c constraints.txt",
+        "uv add -r requirements.txt --index-url https://x.example/simple",
+        "pip install ./local-pkg",
+        "uv add git+https://github.com/x/y",
+        "bun add github:user/repo",
+        "bun add ./pkg.tgz",
+        "pipx install jsdom",
+        "echo 'bun add puppeteer'",
+        "git commit -m 'uv add torch'",
+        "uv remove torch",
+    ],
+)
+def test_ignores_everything_else(command: str) -> None:
+    assert installs(command) == []
+
+
+def test_exact_pins_are_kept() -> None:
+    assert installs("uv add 'foo==1.2.3'") == [Install("PyPI", "foo", "1.2.3", "foo==1.2.3")]
+    assert installs("bun add foo@2.0.0")[0].version == "2.0.0"
+    assert installs("bun add foo@^2.0.0")[0].version is None
+    assert installs("uv add 'foo>=1'")[0].version is None
