@@ -249,10 +249,22 @@ def heavy(
     packages: Annotated[
         list[str] | None, typer.Argument(help="Package specs to check, e.g. `torch` or `vite@6.0.0` (see --ecosystem).")
     ] = None,
-    ecosystem: Annotated[str, typer.Option("--ecosystem", help="PyPI or npm: where PACKAGES come from.")] = "PyPI",
+    ecosystem: Annotated[
+        str, typer.Option("--ecosystem", help="PyPI, npm or crates.io: where PACKAGES come from.")
+    ] = "PyPI",
     max_packages: Annotated[
         int, typer.Option("--max-packages", help="Heavy above this many packages in the resolved tree.")
     ] = heavy_mod.MAX_PACKAGES,
+    max_crates: Annotated[
+        int, typer.Option("--max-crates", help="Heavy above this many crates (crates.io: no wheels, all is compiled).")
+    ] = heavy_mod.MAX_CRATES,
+    features: Annotated[
+        list[str] | None,
+        typer.Option("--features", "-F", help="crates.io: features to enable, repeatable or comma separated."),
+    ] = None,
+    no_default_features: Annotated[
+        bool, typer.Option("--no-default-features", help="crates.io: turn the default features off.")
+    ] = False,
     max_mb: Annotated[
         float, typer.Option("--max-mb", help="Heavy above this many MB of artifacts in the resolved tree.")
     ] = heavy_mod.MAX_MB,
@@ -273,18 +285,21 @@ def heavy(
         if answer:
             typer.echo(answer)
         return
-    if ecosystem not in ("PyPI", "npm"):
-        typer.echo("bdt deps: --ecosystem must be PyPI or npm", err=True)
+    if ecosystem not in ("PyPI", "npm", "crates.io"):
+        typer.echo("bdt deps: --ecosystem must be PyPI, npm or crates.io", err=True)
         raise typer.Exit(EXIT_SETUP)
     if not packages:
         typer.echo("bdt deps heavy: give at least one package (or --hook)", err=True)
         raise typer.Exit(EXIT_SETUP)
-    eco: heavy_mod.Ecosystem = "npm" if ecosystem == "npm" else "PyPI"
+    eco: heavy_mod.Ecosystem = "npm" if ecosystem == "npm" else "crates.io" if ecosystem == "crates.io" else "PyPI"
+    feature_names = tuple(f for item in features or [] for f in item.split(",") if f)
     registry = heavy_mod.PublicRegistry()
-    limits = heavy_mod.Limits(max_packages=max_packages, max_mb=max_mb)
+    limits = heavy_mod.Limits(max_packages=max_packages, max_mb=max_mb, max_crates=max_crates)
     any_heavy = False
     for spec in packages:
         install = parse_spec(eco, spec)
+        if install is not None and eco == "crates.io":
+            install = dataclasses.replace(install, features=feature_names, default_features=not no_default_features)
         if install is None:
             typer.echo(f"{spec}: not a registry package, skipped")
             continue

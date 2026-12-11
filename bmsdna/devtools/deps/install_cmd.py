@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
 from bmsdna.devtools.deps.versions import Ecosystem, normalize_name
@@ -19,24 +19,30 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 _WRAPPERS = {"nohup", "setsid", "time", "command", "exec", "env", "sudo", "timeout", "xargs", "builtin"}
 _KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}"}
 _SHELL_PUNCT = set(";&|()\n")
-_PROGRAMS = re.compile(r"(uv|uvx|pip[\d.]*|python[\d.]*|bun|bunx|npm|npx|pnpm|pnpx|yarn)")
+_PROGRAMS = re.compile(r"(uv|uvx|pip[\d.]*|python[\d.]*|bun|bunx|npm|npx|pnpm|pnpx|yarn|cargo)")
 # options that take a value which is not a package: `pip install -r requirements.txt`
 _VALUE_FLAGS = {
     *("-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url", "--extra-index-url"),
     *("--default-index", "--index", "-f", "--find-links", "--python", "-p", "--group", "--extra", "--registry"),
     *("--with", "--with-requirements", "--prefix", "--target", "-t", "--cwd", "--tag", "--filter", "-w", "--workspace"),
+    # cargo
+    *("-F", "--features", "--rename", "--manifest-path", "--branch", "--rev", "--version", "--root", "--bin"),
+    *("--profile", "-j", "--jobs", "--git", "--path"),
 }
 _PKG_NAME = re.compile(r"^(@[^/@\s]+/[^@=<>~!\[\s]+|[^@=<>~!\[\s]+)")
 _PY_PIN = re.compile(r"==\s*([\w.+!-]+)\s*$")
 _NPM_PIN = re.compile(r"^@(\d+\.\d+\.\d+[\w.+-]*)$")
+_CRATE_REQ = re.compile(r"^@(\S+)$")  # `serde@1`, `serde@=1.0.2`: a cargo version requirement, kept as typed
 
 
 @dataclass(frozen=True)
 class Install:
     ecosystem: Ecosystem
     name: str  # normalised, see `normalize_name`
-    version: str | None  # exact pin, if the spec had one
+    version: str | None  # exact pin (cargo: the version requirement), if the spec had one
     spec: str  # as typed
+    features: tuple[str, ...] = ()  # cargo features: they change what gets built, so they change the tree
+    default_features: bool = True
 
 
 def split_simple_commands(command: str) -> list[list[str]]:
@@ -83,6 +89,25 @@ def _positional(args: list[str]) -> list[str]:
     return out
 
 
+def _cargo_features(args: list[str]) -> tuple[tuple[str, ...], bool]:
+    """(`-F a,b` / `--features a b` values, default features on?) of a cargo add/install."""
+    features: list[str] = []
+    default = True
+    for i, arg in enumerate(args):
+        value: str | None = None
+        if arg in ("-F", "--features") and i + 1 < len(args):
+            value = args[i + 1]
+        elif arg.startswith("--features="):
+            value = arg.removeprefix("--features=")
+        elif arg.startswith("-F") and len(arg) > 2:
+            value = arg[2:]
+        if value:
+            features += [f for f in re.split(r"[,\s]+", value) if f]
+        if arg == "--no-default-features":
+            default = False
+    return tuple(dict.fromkeys(features)), default
+
+
 def _first_arg(args: list[str]) -> list[str]:
     return _positional(args)[:1]
 
@@ -112,6 +137,8 @@ def _specs(tokens: list[str]) -> tuple[Ecosystem, list[str]]:
         return "PyPI", _with_values(args) if args[:1] == ["run"] else []
     if prog == "uvx":
         return "PyPI", _with_values(args)
+    if prog == "cargo" and args[:1] in (["add"], ["install"]):
+        return "crates.io", _positional(args[1:])
     if prog in ("bunx", "npx", "pnpx"):
         return "npm", _first_arg(args)
     if prog in ("bun", "npm", "pnpm", "yarn"):
@@ -135,7 +162,7 @@ def parse_spec(ecosystem: Ecosystem, spec: str) -> Install | None:
         return None
     name = m.group(1)
     rest = spec[len(name) :]
-    pin = _PY_PIN.search(rest) if ecosystem == "PyPI" else _NPM_PIN.match(rest)
+    pin = {"PyPI": _PY_PIN.search, "crates.io": _CRATE_REQ.match}.get(ecosystem, _NPM_PIN.match)(rest)
     return Install(ecosystem, normalize_name(ecosystem, name), pin.group(1) if pin else None, spec)
 
 
@@ -143,5 +170,10 @@ def installs(command: str) -> list[Install]:
     out: list[Install] = []
     for tokens in split_simple_commands(command):
         ecosystem, specs = _specs(tokens)
-        out += [i for s in specs if (i := parse_spec(ecosystem, s))]
+        for spec in specs:
+            if install := parse_spec(ecosystem, spec):
+                if ecosystem == "crates.io":
+                    features, default = _cargo_features(tokens)
+                    install = replace(install, features=features, default_features=default)
+                out.append(install)
     return out

@@ -3,16 +3,18 @@
 Meant for agents: an install of such a package is a decision for the user (`--hook` is a Claude Code `PreToolUse`
 hook that answers `ask`). "Heavy" is one of
 
-- the package is on `STATIC_HEAVY` (known giants, no network needed),
+- the package is on `STATIC_HEAVY_PYPI` / `STATIC_HEAVY_NPM` (known giants, no network needed),
 - the package is on `PREFER_DUCKDB` (dataframe libraries: DuckDB is usually the better fit, so the user decides),
 - its resolved tree has more than `max_packages` packages,
 - the tree's artifacts add up to more than `max_mb` MB.
 
-Python trees come from `uv pip compile` (metadata only) on public PyPI with every configured index ignored, so a
-private package fails to resolve instead of its name going to pypi.org. npm trees are walked through
-registry.npmjs.org with every range read as "latest" (an estimate); scopes mapped to a registry in `.npmrc` /
-`bunfig.toml` and our own packages are never looked up. Everything that goes wrong (offline, timeout, unknown
-package) means "not known to be heavy": the check never blocks on its own failure.
+Python trees come from `uv pip compile` (metadata only) on public PyPI with every configured index ignored. npm
+trees are walked through registry.npmjs.org with every range read as "latest" (an estimate). Names reach only those
+two public registries, which is what installing a public package does anyway; but a private package the check
+cannot recognise as private (not one of our internal names, not in a scope mapped to a registry in the project's or
+the user's `.npmrc` / `bunfig.toml`) has its name sent there too, where it simply does not exist. Everything that
+goes wrong (offline, timeout, unknown package, bad hook input) means "not known to be heavy": the check never
+blocks on its own failure.
 """
 
 from __future__ import annotations
@@ -24,8 +26,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
@@ -39,12 +42,12 @@ from bmsdna.devtools.deps.versions import Ecosystem, normalize_name
 
 MAX_PACKAGES = 30
 MAX_MB = 150
+MAX_CRATES = 150  # no wheels: everything is compiled, so a Rust tree is judged by its crate count alone
 DEADLINE_SECS = 18.0  # whole check; a hook gets 30 s, one slow request can still overrun it by HTTP_TIMEOUT_SECS
 HTTP_TIMEOUT_SECS = 8.0
 MB = 1024 * 1024
 
-STATIC_HEAVY: dict[str, str] = {
-    # PyPI
+STATIC_HEAVY_PYPI: dict[str, str] = {
     "torch": "PyTorch (~1 GB with CUDA)",
     "torchvision": "PyTorch vision (pulls torch)",
     "torchaudio": "PyTorch audio (pulls torch)",
@@ -56,7 +59,8 @@ STATIC_HEAVY: dict[str, str] = {
     "opencv-python": "OpenCV (~60 MB)",
     "opencv-contrib-python": "OpenCV (~70 MB)",
     "onnxruntime-gpu": "ONNX Runtime GPU (~300 MB)",
-    # npm
+}
+STATIC_HEAVY_NPM: dict[str, str] = {
     "electron": "Electron downloads a full Chromium (~200 MB)",
     "cypress": "Cypress downloads a ~500 MB binary",
     "puppeteer": "Puppeteer downloads Chromium (~170 MB)",
@@ -65,12 +69,291 @@ STATIC_HEAVY: dict[str, str] = {
 }
 PREFER_DUCKDB_REASON = "DuckDB is usually the better fit (SQL over files and dataframes, see the duckdb skill)"
 PREFER_DUCKDB = {"pandas", "polars", "polars-lts-cpu", "polars-u64-idx", "modin"}
+STATIC_HEAVY_CRATES: dict[str, str] = {
+    "bevy": "game engine, hundreds of crates and minutes to compile",
+    "tauri": "desktop app framework, hundreds of crates",
+    "datafusion": "query engine, hundreds of crates",
+    "burn": "deep learning framework, hundreds of crates",
+    "tch": "libtorch bindings, downloads ~2 GB",
+}
+PREFER_DUCKDB_CRATES = {"polars"}
+# What `init-app-stack` installs (templates/ and scripts/create.py of the skills repo): approved, never asked about.
+# `bmsdna-*` and `@bmsuisse/*` are ours (INTERNAL_PREFIXES). Keep in sync when the templates change.
+APPROVED: dict[Ecosystem, frozenset[str]] = {
+    "PyPI": frozenset(
+        [
+            "fastapi",
+            "granian",
+            "pgdevkit",
+            "pydantic-settings",
+            "pytest",
+            "pytest-asyncio",
+            "ruff",
+            "ty",
+            "typer",
+            "uv-build",
+            "setuptools",
+        ]
+    ),
+    "npm": frozenset(
+        [
+            "@biomejs/biome",
+            "@heroicons/react",
+            "@hey-api/openapi-ts",
+            "@tailwindcss/vite",
+            "@tanstack/react-devtools",
+            "@tanstack/react-form",
+            "@tanstack/react-query",
+            "@tanstack/react-query-devtools",
+            "@tanstack/react-router",
+            "@tanstack/react-router-devtools",
+            "@tanstack/react-table",
+            "@tanstack/react-virtual",
+            "@tanstack/router-plugin",
+            "@types/node",
+            "@types/react",
+            "@types/react-dom",
+            "@vitejs/plugin-react",
+            "class-variance-authority",
+            "clsx",
+            "lucide-react",
+            "react",
+            "react-dom",
+            "tailwind-merge",
+            "tailwindcss",
+            "tw-animate-css",
+            "typescript",
+            "vite",
+            "zod",
+            "zustand",
+        ]
+    ),
+    "crates.io": frozenset(
+        [
+            "assert-cmd",
+            "axum",
+            "bb8",
+            "bb8-postgres",
+            "clap",
+            "dotenvy",
+            "http-body-util",
+            "predicates",
+            "rustls",
+            "rustls-platform-verifier",
+            "serde",
+            "serde-json",
+            "thiserror",
+            "tokio",
+            "tokio-postgres",
+            "tokio-postgres-rustls",
+            "tower",
+            "tower-http",
+            "tracing",
+            "tracing-subscriber",
+            "utoipa",
+            "utoipa-axum",
+        ]
+    ),
+}
+# Common packages measured light (see `bdt deps heavy`): no lookup needed.
+# Measured 2026-12 with this check over the direct dependencies of our projects (default extras, so a spec with extras
+# like `uvicorn[standard]` is still looked up). Crates are not listed: their tree depends on the features, and
+# `cargo tree` is fast anyway. Re-measure rather than add by hand: `bdt deps heavy PACKAGE`.
+KNOWN_LIGHT: dict[Ecosystem, frozenset[str]] = {
+    "PyPI": frozenset(
+        [
+            "adlfs",
+            "aiofiles",
+            "aiohttp",
+            "argon2-cffi",
+            "arro3-core",
+            "async-lru",
+            "asyncpg",
+            "autoflake",
+            "azure-identity",
+            "azure-",
+            "servicebus",
+            "azure-storage-blob",
+            "azure-storage-file-datalake",
+            "cryptography",
+            "databricks-sdk",
+            "databricks-sql-",
+            "connector",
+            "defusedxml",
+            "deltalake",
+            "deltalake2db",
+            "docker",
+            "duckdb",
+            "faker",
+            "fastexcel",
+            "httpx",
+            "httpx-ntlm",
+            "httpx2",
+            "hypothesis",
+            "import-linter",
+            "isort",
+            "itsdangerous",
+            "jinja2",
+            "jsonschema",
+            "lark",
+            "lxml",
+            "lxml-stubs",
+            "meilisearch",
+            "msal",
+            "mssql-python",
+            "numexpr",
+            "numpy",
+            "openai",
+            "openpyxl",
+            "opentelemetry-instrumentation-aiohttp-client",
+            "opentelemetry-",
+            "instrumentation-fastapi",
+            "orjson",
+            "packaging",
+            "pdf-oxide",
+            "pem",
+            "pgqueuer",
+            "phonenumbers",
+            "pillow",
+            "pip-system-certs",
+            "playwright",
+            "plotly",
+            "prek",
+            "procrastinate",
+            "psutil",
+            "psycopg",
+            "psycopg-pool",
+            "pyarrow",
+            "pyarrow-stubs",
+            "pycln",
+            "pydantic",
+            "pydantic-ai-harness",
+            "pydantic-ai-slim",
+            "pydantic-monty",
+            "pyjwt",
+            "pyodbc",
+            "pypdf",
+            "pypdfium2",
+            "pyright",
+            "pytest-cov",
+            "pytest-env",
+            "pytest-playwright",
+            "pytest-timeout",
+            "python-docx",
+            "python-dotenv",
+            "python-multipart",
+            "python-pptx",
+            "pytz",
+            "pyyaml",
+            "redis",
+            "reportlab",
+            "requests",
+            "requests-ntlm",
+            "rich",
+            "ruamel-yaml",
+            "rustworkx",
+            "segno",
+            "shandy-sqlfmt",
+            "skillup",
+            "sqlglot",
+            "starlette",
+            "tenacity",
+            "tomli-w",
+            "tqdm",
+            "tree-sitter",
+            "truststore",
+            "types-lxml",
+            "typst",
+            "tzdata",
+            "unidecode",
+            "uvicorn",
+            "xlsxwriter",
+            "xmltodict",
+            "xxhash",
+            "yamlfix",
+            "zeep",
+            "zensical",
+            "zxing-cpp",
+        ]
+    ),
+    "npm": frozenset(
+        [
+            "@atlaskit/pragmatic-drag-and-drop",
+            "@base-ui/react",
+            "@codemirror/autocomplete",
+            "@codemirror/commands",
+            "@codemirror/lang-json",
+            "@codemirror/language",
+            "@codemirror/lint",
+            "@codemirror/state",
+            "@codemirror/view",
+            "@eslint/js",
+            "@expo/metro-runtime",
+            "@fontsource-variable/inter",
+            "@fullcalendar/react",
+            "@playwright/test",
+            "@radix-",
+            "ui/react-dialog",
+            "@radix-ui/react-scroll-area",
+            "@radix-ui/react-tooltip",
+            "@resvg/resvg-js",
+            "@shadcn/lint",
+            "@tanstack/query-async-storage-persister",
+            "@tanstack/react-hotkeys",
+            "@tanstack/react-query-persist-client",
+            "@testing-library/dom",
+            "@testing-library/jest-dom",
+            "@testing-library/react",
+            "@testing-library/user-event",
+            "@tiptap/react",
+            "@types/bun",
+            "@types/leaflet",
+            "@uiw/react-codemirror",
+            "@xyflow/react",
+            "chart.js",
+            "cmdk",
+            "date-fns",
+            "dompurify",
+            "eslint-plugin-react-refresh",
+            "expo-audio",
+            "expo-keep-awake",
+            "expo-network",
+            "expo-secure-store",
+            "expo-",
+            "status-bar",
+            "fflate",
+            "globals",
+            "idb-keyval",
+            "jspdf",
+            "jspdf-autotable",
+            "leaflet",
+            "oxlint",
+            "playwright-core",
+            "react-leaflet",
+            "react-native-safe-area-context",
+            "react-native-svg",
+            "react-native-web",
+            "react-pdf",
+            "sonner",
+            "typescript-eslint",
+            "vega-embed",
+            "vega-lite",
+            "vue",
+            "vue-tsc",
+            "xlsx",
+        ]
+    ),
+    "crates.io": frozenset(),
+}
 STATIC_HEAVY_PREFIXES = ("nvidia-",)  # CUDA wheels, hundreds of MB each
 INTERNAL_PREFIXES = ("bmsdna-", "@bmsuisse/")
 INTERNAL_NAMES = {"pgdevkit", "arrowbricks", "onetrade-mock", "tree-sitter-cal", "playwright-bun-unofficial"}
-MANIFESTS = ("pyproject.toml", "package.json")
+MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml")
 NOT_PACKAGES = {"version", "node", "npm", "bun", "yarn", "pnpm"}
 
+_CRATE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_CARGO_REQ = re.compile(r"[\w.^~=<>*, +-]+")
+_FEATURE = re.compile(r"[A-Za-z0-9_.+-]+")
 _NPM_DEP = re.compile(r'"(@?[\w./-]+)"\s*:\s*"(?:[\^~<>=]*\d[^"]*|latest|\*)"')
 _PY_DEP_SPEC = re.compile(r"""["']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?\s*(?:==|>=|<=|~=|!=|<|>)[^"']*["']""")
 _PY_DEP_BARE = re.compile(r"""^\s*["']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?["'],?\s*$""", re.MULTILINE)
@@ -83,6 +366,7 @@ class Registry(Protocol):
     def pypi_resolve(self, spec: str, timeout: float) -> list[tuple[str, str]] | None: ...
     def pypi_artifact_size(self, name: str, version: str) -> int: ...
     def npm_meta(self, name: str, version: str | None) -> dict[str, Any] | None: ...
+    def cargo_tree(self, install: Install, timeout: float) -> list[str] | None: ...
 
 
 def _public_index_env() -> dict[str, str]:
@@ -96,11 +380,17 @@ class PublicRegistry:
         self._session.headers["User-Agent"] = "bdt (bmsuisse devtools; https://github.com/bmsuisse/devtools)"
 
     def _get(self, url: str) -> dict[str, Any] | None:
-        try:
-            response = self._session.get(url, timeout=HTTP_TIMEOUT_SECS)
-            return response.json() if response.ok else None
-        except requests.RequestException, ValueError:
-            return None
+        """JSON of the URL, or None. One retry after a 429 (registry.npmjs.org throttles bursts)."""
+        for attempt in range(2):
+            try:
+                response = self._session.get(url, timeout=HTTP_TIMEOUT_SECS)
+                if response.status_code == 429 and attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                return response.json() if response.ok else None
+            except requests.RequestException, ValueError:
+                return None
+        return None
 
     def pypi_resolve(self, spec: str, timeout: float) -> list[tuple[str, str]] | None:
         """Pinned (name, version) pairs `uv pip compile` resolves on public PyPI, or None if it can't."""
@@ -141,6 +431,46 @@ class PublicRegistry:
     def npm_meta(self, name: str, version: str | None) -> dict[str, Any] | None:
         return self._get(f"{NPM_URL}/{quote(name, safe='@')}/{version or 'latest'}")
 
+    def cargo_tree(self, install: Install, timeout: float) -> list[str] | None:
+        """Crates `cargo tree -e normal,build` builds for the host with the install's features, or None if it can't.
+
+        A throwaway crate depending on the package, declared the way `cargo add` would (version, features, default
+        features): features change what gets built, so they change the tree, unlike Cargo.lock which lists them all.
+        """
+        search = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".cargo" / "bin")])
+        cargo = shutil.which("cargo", path=search)
+        req = install.version if install.version and _CARGO_REQ.fullmatch(install.version) else "*"
+        name = re.split(r"[@=<>~!\s]", install.spec, maxsplit=1)[
+            0
+        ]  # as typed: cargo wants `azure_core`, not `azure-core`
+        if cargo is None or not _CRATE_NAME.fullmatch(name) or not all(_FEATURE.fullmatch(f) for f in install.features):
+            return None
+        features = ", ".join(f'"{f}"' for f in install.features)
+        manifest = (
+            '[package]\nname = "bdt-heavy-probe"\nversion = "0.0.0"\nedition = "2021"\n\n[lib]\npath = "lib.rs"\n\n'
+            f'[dependencies]\n"{name}" = {{ version = "{req}", features = [{features}], '
+            f"default-features = {str(install.default_features).lower()} }}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Cargo.toml").write_text(manifest, encoding="utf-8")
+            (Path(tmp) / "lib.rs").write_text("", encoding="utf-8")
+            try:
+                result = subprocess.run(
+                    [cargo, "tree", "-e", "normal,build", "--prefix", "none", "-f", "{p}", "-q"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(timeout, 1.0),
+                    cwd=tmp,
+                    env={**os.environ, "CARGO_TERM_COLOR": "never"},
+                )
+            except OSError, subprocess.SubprocessError:
+                return None
+        if result.returncode != 0:
+            return None
+        crates = {line.split()[0] for line in result.stdout.splitlines() if line.strip()} - {"bdt-heavy-probe"}
+        return sorted(crates) or None
+
 
 @dataclass(frozen=True)
 class Verdict:
@@ -155,6 +485,7 @@ class Verdict:
 class Limits:
     max_packages: int = MAX_PACKAGES
     max_mb: float = MAX_MB
+    max_crates: int = MAX_CRATES
     deadline: float = field(default_factory=lambda: time.monotonic() + DEADLINE_SECS)
 
 
@@ -163,13 +494,28 @@ def is_internal(name: str) -> bool:
 
 
 def static_reason(install: Install) -> str | None:
-    if reason := STATIC_HEAVY.get(install.name):
+    if install.ecosystem == "npm":
+        return STATIC_HEAVY_NPM.get(install.name)
+    if install.ecosystem == "crates.io":
+        if install.name in PREFER_DUCKDB_CRATES:
+            return PREFER_DUCKDB_REASON
+        return STATIC_HEAVY_CRATES.get(install.name)
+    if reason := STATIC_HEAVY_PYPI.get(install.name):
         return reason
     if install.name.startswith(STATIC_HEAVY_PREFIXES):
         return "NVIDIA CUDA wheel (hundreds of MB)"
-    if install.ecosystem == "PyPI" and install.name in PREFER_DUCKDB:
-        return PREFER_DUCKDB_REASON
-    return None
+    return PREFER_DUCKDB_REASON if install.name in PREFER_DUCKDB else None
+
+
+def _map_until[T, R](fn: Callable[[T], R], items: list[T], deadline: float) -> list[R | None]:
+    """`fn` over items in parallel; results not ready at the deadline are None and their threads are not awaited."""
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        futures = [pool.submit(fn, item) for item in items]
+        wait(futures, timeout=max(deadline - time.monotonic(), 0))
+        return [f.result() if f.done() and f.exception() is None else None for f in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _pypi_tree(registry: Registry, install: Install, limits: Limits) -> list[tuple[str, int]] | None:
@@ -180,40 +526,57 @@ def _pypi_tree(registry: Registry, install: Install, limits: Limits) -> list[tup
     if not resolved:
         return None
 
-    def size(nv: tuple[str, str]) -> int:
-        return registry.pypi_artifact_size(*nv) if time.monotonic() < limits.deadline else 0
-
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        sizes = list(pool.map(size, resolved))
-    return [(name, s) for (name, _), s in zip(resolved, sizes, strict=True)]
+    sizes = _map_until(lambda nv: registry.pypi_artifact_size(*nv), resolved, limits.deadline)
+    return [(name, s or 0) for (name, _), s in zip(resolved, sizes, strict=True)]
 
 
 def _npm_tree(registry: Registry, install: Install, limits: Limits) -> list[tuple[str, int]] | None:
     """Walk `dependencies` level by level; stops once over the package limit (already heavy) or at the deadline."""
     seen: dict[str, int] = {}
     level: list[tuple[str, str | None]] = [(install.name, install.version)]
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        while level and len(seen) <= limits.max_packages and time.monotonic() < limits.deadline:
-            metas = list(pool.map(lambda nv: registry.npm_meta(*nv), level))
-            nxt: list[tuple[str, str | None]] = []
-            for (name, _), meta in zip(level, metas, strict=True):
-                if meta is None:
-                    if name == install.name:
-                        return None
-                    continue
-                seen[name] = (meta.get("dist") or {}).get("unpackedSize") or 0
-                nxt += [(dep, None) for dep in (meta.get("dependencies") or {}) if dep not in seen]
-            level = list(dict.fromkeys(nxt))
+    while level and len(seen) <= limits.max_packages and time.monotonic() < limits.deadline:
+        metas = _map_until(lambda nv: registry.npm_meta(*nv), level, limits.deadline)
+        nxt: list[tuple[str, str | None]] = []
+        for (name, _), meta in zip(level, metas, strict=True):
+            if meta is None:
+                if name == install.name:
+                    return None
+                continue
+            seen[name] = (meta.get("dist") or {}).get("unpackedSize") or 0
+            nxt += [(dep, None) for dep in (meta.get("dependencies") or {}) if dep not in seen]
+        level = list(dict.fromkeys(nxt))
     return list(seen.items())
 
 
+def _cargo_tree(registry: Registry, install: Install, limits: Limits) -> list[tuple[str, int]] | None:
+    crates = registry.cargo_tree(install, limits.deadline - time.monotonic())
+    return [(c, 0) for c in crates] if crates else None
+
+
+def _features_note(install: Install) -> str:
+    parts = [f"features {','.join(install.features)}"] if install.features else []
+    if not install.default_features:
+        parts.append("no default features")
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
 def assess(install: Install, registry: Registry, limits: Limits | None = None) -> Verdict | None:
-    """The verdict for one package, or None when it can't be told (internal, unknown, offline)."""
+    """The verdict for one package, or None when it can't be told (unknown, not public, offline)."""
     limits = limits or Limits()
+    if install.name in APPROVED[install.ecosystem]:
+        return Verdict(install.name, False, f"{install.name}: approved (the init-app-stack stack)")
+    if is_internal(install.name):
+        return Verdict(install.name, False, f"{install.name}: ours")
     if reason := static_reason(install):
         return Verdict(install.name, True, f"{install.name}: {reason}")
-    if is_internal(install.name):
-        return None
+    if install.name in KNOWN_LIGHT[install.ecosystem] and "[" not in install.spec:
+        return Verdict(install.name, False, f"{install.name}: known light")
+    if install.ecosystem == "crates.io":
+        crates = _cargo_tree(registry, install, limits)
+        if not crates:
+            return None
+        summary = f"{install.name}{_features_note(install)}: about {len(crates)} crates, all compiled from source"
+        return Verdict(install.name, len(crates) > limits.max_crates, summary, len(crates))
     tree = (
         _pypi_tree(registry, install, limits) if install.ecosystem == "PyPI" else _npm_tree(registry, install, limits)
     )
@@ -237,10 +600,10 @@ def _folders(cwd: str) -> list[Path]:
 
 
 def private_scopes(cwd: str) -> set[str]:
-    """npm scopes mapped to a registry in .npmrc / bunfig.toml: not public."""
+    """npm scopes mapped to a registry in a project or user .npmrc / bunfig.toml: not public."""
     scopes: set[str] = set()
-    for folder in _folders(cwd):
-        for fname in (".npmrc", "bunfig.toml"):
+    for folder in [*_folders(cwd), Path.home()]:  # project levels, then the user's own ~/.npmrc / ~/bunfig.toml
+        for fname in (".npmrc", "bunfig.toml", ".bunfig.toml"):
             try:
                 text = (folder / fname).read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -250,7 +613,9 @@ def private_scopes(cwd: str) -> set[str]:
 
 
 def _mentions(text: str, name: str) -> bool:
-    return re.search(rf"(?<![\w@/.-]){re.escape(name)}(?![\w.-])", text, re.IGNORECASE) is not None
+    """Does text name the package? `-`, `_` and `.` are interchangeable (PyPI and crates.io treat them so)."""
+    body = r"[-_.]+".join(re.escape(part) for part in re.split(r"[-_.]+", name))
+    return re.search(rf"(?<![\w@/.-]){body}(?![\w.-])", text, re.IGNORECASE) is not None
 
 
 def declared(name: str, cwd: str) -> bool:
@@ -265,10 +630,56 @@ def declared(name: str, cwd: str) -> bool:
     return False
 
 
+def _cargo_deps(text: str) -> dict[str, Install]:
+    """Registry crates a Cargo.toml declares (every dependency table), with their features."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    kinds = ("dependencies", "dev-dependencies", "build-dependencies")
+    tables = [doc.get(k) for k in kinds] + [(doc.get("workspace") or {}).get("dependencies")]
+    tables += [t.get(k) for t in (doc.get("target") or {}).values() if isinstance(t, dict) for k in kinds]
+    out: dict[str, Install] = {}
+    for table in tables:
+        for key, value in (table if isinstance(table, dict) else {}).items():
+            spec = value if isinstance(value, dict) else {"version": value}
+            if not isinstance(spec.get("version"), str) or {"path", "git", "workspace"} & spec.keys():
+                continue
+            name = str(spec.get("package", key))
+            features = tuple(str(f) for f in spec.get("features") or [] if isinstance(f, str))
+            default = spec.get("default-features", spec.get("default_features", True)) is not False
+            out.setdefault(
+                normalize_name("crates.io", name),
+                Install("crates.io", normalize_name("crates.io", name), spec["version"], name, features, default),
+            )
+    return out
+
+
+def _edited_text(tool_input: dict[str, Any], existing: str) -> str:
+    """The file after a Write (its content) or Edit / MultiEdit (the replacements applied to `existing`)."""
+    if isinstance(tool_input.get("content"), str):
+        return tool_input["content"]
+    edits = [tool_input] if "new_string" in tool_input else []
+    edits += [e for e in tool_input.get("edits") or [] if isinstance(e, dict)]
+    text = existing
+    for edit in edits:
+        old, new = edit.get("old_string"), edit.get("new_string")
+        if isinstance(old, str) and isinstance(new, str) and old in text:
+            text = text.replace(old, new, 1)
+    return text
+
+
 def added_in_edit(tool_input: dict[str, Any]) -> list[Install]:
     """Packages an Edit/Write puts into a manifest that its file did not name before."""
     path = str(tool_input.get("file_path", ""))
     fname = PurePosixPath(path.replace("\\", "/")).name
+    if fname == "Cargo.toml":
+        try:
+            before = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            before = ""
+        known = _cargo_deps(before)
+        return [i for name, i in _cargo_deps(_edited_text(tool_input, before)).items() if name not in known]
     ecosystem: Ecosystem
     if fname == "package.json":
         ecosystem, patterns = "npm", [_NPM_DEP]
@@ -311,7 +722,9 @@ def hook_answer(
     data: dict[str, Any], registry_factory: Callable[[], Registry] = PublicRegistry, limits: Limits | None = None
 ) -> dict[str, Any] | None:
     """The `PreToolUse` hook output for a Claude Code hook payload: `ask` for a heavy install, else None."""
-    tool_input = data.get("tool_input") or {}
+    tool_input = data.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
     if data.get("tool_name") == "Bash":
         candidates = installs(str(tool_input.get("command", "")))
     else:
@@ -335,12 +748,10 @@ def hook_answer(
 
 
 def run_hook(stdin_text: str, registry_factory: Callable[[], Registry] = PublicRegistry) -> str:
-    """Hook entry: JSON in, JSON out ("" for no opinion). Never raises on bad input."""
+    """Hook entry: JSON in, JSON out ("" for no opinion). Never raises: any error means no opinion."""
     try:
         data = json.loads(stdin_text)
-    except ValueError:
+        answer = hook_answer(data, registry_factory) if isinstance(data, dict) else None
+        return json.dumps(answer) if answer else ""
+    except Exception:
         return ""
-    if not isinstance(data, dict):
-        return ""
-    answer = hook_answer(data, registry_factory)
-    return json.dumps(answer) if answer else ""

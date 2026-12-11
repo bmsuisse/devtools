@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from bmsdna.devtools.cli import app
 from bmsdna.devtools.deps import heavy
 from bmsdna.devtools.deps.heavy import MB, Limits, added_in_edit, check, hook_answer, private_scopes, run_hook
-from bmsdna.devtools.deps.install_cmd import installs
+from bmsdna.devtools.deps.install_cmd import Install, installs
 
 runner = CliRunner()
 
@@ -24,6 +24,8 @@ class FakeRegistry:
         self.npm = npm or {}
         self.resolved: list[str] = []
         self.npm_calls: list[str] = []
+        self.cargo_calls: list[Install] = []
+        self.crates: dict[str, list[str]] = {}
 
     def pypi_resolve(self, spec: str, timeout: float) -> list[tuple[str, str]] | None:
         self.resolved.append(spec)
@@ -36,6 +38,10 @@ class FakeRegistry:
     def npm_meta(self, name: str, version: str | None) -> dict[str, Any] | None:
         self.npm_calls.append(name)
         return self.npm.get(name)
+
+    def cargo_tree(self, install: Install, timeout: float) -> list[str] | None:
+        self.cargo_calls.append(install)
+        return self.crates.get(install.name)
 
 
 def npm_pkg(deps: list[str], mb: int = 1) -> dict[str, Any]:
@@ -207,6 +213,42 @@ def test_hook_is_silent_for_other_commands_and_garbage() -> None:
     assert run_hook("[1, 2]", FakeRegistry) == ""
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tool_name": "Write", "tool_input": []},
+        {"tool_name": "Write", "tool_input": {"file_path": 5, "content": None, "edits": 3}},
+        {"tool_name": "Bash", "tool_input": {"command": ["uv", "add", "x"]}},
+        {"tool_name": "Bash"},
+        {"tool_input": {"command": "uv add torch"}, "cwd": 3},
+    ],
+)
+def test_hook_never_raises_on_odd_payloads(payload: Any) -> None:
+    run_hook(json.dumps(payload), FakeRegistry)  # must not raise
+
+
+def test_known_giant_names_are_per_ecosystem() -> None:
+    assert verdicts("bun add tensorflow", FakeRegistry(npm={"tensorflow": npm_pkg([])})) == []
+    assert len(verdicts("uv add tensorflow", NoNetwork())) == 1
+
+
+def test_user_level_npmrc_scope_is_private(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / ".npmrc").write_text("@corp:registry=https://npm.example.com/\n")
+    assert verdicts("bun add @corp/secret", NoNetwork(), cwd="/nonexistent") == []
+
+
+def test_slow_registry_does_not_hold_the_check_past_the_deadline() -> None:
+    class Slow(FakeRegistry):
+        def npm_meta(self, name: str, version: str | None) -> dict[str, Any] | None:
+            time.sleep(5)
+            return npm_pkg([])
+
+    started = time.monotonic()
+    assert check(installs("bun add app"), "/nonexistent", Slow(), Limits(deadline=time.monotonic() + 0.3)) == []
+    assert time.monotonic() - started < 3
+
+
 def test_cli_hook_prints_the_answer_and_exits_zero() -> None:
     payload = json.dumps({"tool_name": "Bash", "cwd": "/nonexistent", "tool_input": {"command": "uv add torch"}})
     result = runner.invoke(app, ["deps", "heavy", "--hook"], input=payload)
@@ -220,3 +262,127 @@ def test_cli_exit_codes() -> None:
     assert runner.invoke(app, ["deps", "heavy", "bmsdna-foo"]).exit_code == 0
     assert runner.invoke(app, ["deps", "heavy"]).exit_code == 2
     assert runner.invoke(app, ["deps", "heavy", "--ecosystem", "cargo", "x"]).exit_code == 2
+
+
+def crates(n: int) -> list[str]:
+    return [f"c{i}" for i in range(n)]
+
+
+def test_rust_tree_is_judged_by_crate_count_alone() -> None:
+    reg = FakeRegistry()
+    reg.crates = {"small": crates(heavy.MAX_CRATES), "big": crates(heavy.MAX_CRATES + 1)}
+    assert verdicts("cargo add small", reg) == []
+    (v,) = verdicts("cargo add big", reg)
+    assert "151 crates" in v.summary and "compiled from source" in v.summary
+
+
+def test_rust_features_reach_the_resolver_and_the_summary() -> None:
+    reg = FakeRegistry()
+    reg.crates = {"fat": crates(heavy.MAX_CRATES + 1)}
+    (v,) = verdicts("cargo add fat@1.2 --no-default-features -F a,b", reg)
+    (call,) = reg.cargo_calls
+    assert (call.version, call.features, call.default_features) == ("1.2", ("a", "b"), False)
+    assert "features a,b; no default features" in v.summary
+
+
+def test_rust_unresolvable_crate_is_not_known_to_be_heavy() -> None:
+    assert verdicts("cargo add nope", FakeRegistry()) == []
+
+
+def test_rust_giants_and_polars_need_no_cargo() -> None:
+    assert len(verdicts("cargo add bevy", NoNetwork())) == 1
+    (v,) = verdicts("cargo add polars", NoNetwork())
+    assert "DuckDB" in v.summary
+
+
+def test_approved_internal_and_known_light_are_never_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert verdicts("uv add fastapi pytest bmsdna-foo", NoNetwork()) == []
+    assert verdicts("bun add react @tanstack/react-query @bmsuisse/ui", NoNetwork()) == []
+    assert verdicts("cargo add tokio serde_json axum", NoNetwork()) == []
+    assert verdicts("uv add requests httpx duckdb", NoNetwork()) == []
+    assert verdicts("bun add date-fns", NoNetwork()) == []
+    monkeypatch.setitem(heavy.KNOWN_LIGHT, "PyPI", frozenset({"extra-pkg"}))
+    assert verdicts("uv add extra-pkg", NoNetwork()) == []
+    reg = FakeRegistry(py={"extra-pkg": [(c, 1) for c in crates(heavy.MAX_PACKAGES + 1)]})
+    assert len(verdicts("uv add 'extra-pkg[more]'", reg)) == 1  # extras: looked up, not waved through
+
+
+def test_the_stack_init_app_stack_installs_is_approved() -> None:
+    (v,) = (heavy.assess(i, NoNetwork()) for i in installs("uv add fastapi"))
+    assert v is not None and not v.heavy and "approved" in v.summary
+
+
+def test_crate_names_with_underscores_count_as_declared(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text('[dependencies]\nserde_json = "1"\n')
+    reg = FakeRegistry()
+    reg.crates = {"serde-json": crates(500)}
+    assert verdicts("cargo add serde-json", reg, cwd=str(tmp_path)) == []
+
+
+CARGO = """\
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+local = { path = "../local" }
+shared.workspace = true
+
+[dev-dependencies]
+renamed = { package = "real-name", version = "2", default-features = false }
+
+[profile.release]
+opt-level = "3"
+"""
+
+
+def test_cargo_toml_write_names_only_new_registry_crates(tmp_path: Path) -> None:
+    manifest = tmp_path / "Cargo.toml"
+    manifest.write_text(CARGO)
+    new = CARGO + '\n[build-dependencies]\ncc = "1"\n'
+    new = new.replace(
+        'serde = { version = "1", features = ["derive"] }',
+        'serde = { version = "1", features = ["derive"] }\ntokio = { version = "1", features = ["full"], default-features = false }',
+    )
+    added = added_in_edit({"file_path": str(manifest), "content": new})
+    assert [(i.name, i.features, i.default_features) for i in added] == [
+        ("tokio", ("full",), False),
+        ("cc", (), True),
+    ]
+
+
+def test_cargo_toml_edit_applies_the_replacement_before_looking(tmp_path: Path) -> None:
+    manifest = tmp_path / "Cargo.toml"
+    manifest.write_text(CARGO)
+    edit = {"file_path": str(manifest), "old_string": "shared.workspace = true", "new_string": 'reqwest = "0.12"'}
+    assert [i.name for i in added_in_edit(edit)] == ["reqwest"]
+    assert [i.name for i in added_in_edit({**edit, "new_string": "shared.workspace = true # same"})] == []
+
+
+def test_cargo_toml_renamed_dependency_uses_the_real_crate_name() -> None:
+    from bmsdna.devtools.deps.heavy import _cargo_deps
+
+    deps = _cargo_deps(CARGO)
+    assert "real-name" in deps and "local" not in deps and "shared" not in deps and "app" not in deps
+
+
+def test_public_registry_refuses_odd_crate_names_and_features() -> None:
+    reg = heavy.PublicRegistry()
+    assert reg.cargo_tree(Install("crates.io", "x", None, 'x"; evil = "1'), 1.0) is None
+    assert reg.cargo_tree(Install("crates.io", "ok", None, "ok", ('a"]\n[x',)), 1.0) is None
+
+
+def test_cargo_gets_the_crate_name_as_typed(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        seen.append((Path(kwargs["cwd"]) / "Cargo.toml").read_text())
+        raise OSError
+
+    monkeypatch.setattr(heavy.shutil, "which", lambda *a, **k: "/bin/cargo")
+    monkeypatch.setattr(heavy.subprocess, "run", fake_run)
+    (install,) = installs("cargo add mime_guess@2 -F x")
+    assert heavy.PublicRegistry().cargo_tree(install, 5.0) is None
+    assert '"mime_guess" = { version = "2", features = ["x"], default-features = true }' in seen[0]
