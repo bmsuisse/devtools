@@ -374,17 +374,46 @@ def _public_index_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not re.match(r"(UV|PIP)_.*(INDEX|FIND_LINKS)", k)}
 
 
+def _cargo_source_replaced() -> bool:
+    """Is cargo configured to take crates.io from somewhere else (source replacement, a private registry)?
+
+    Then `cargo tree` would send our crate names there and not to public crates.io, so the lookup is skipped.
+    """
+    if any(key.startswith(("CARGO_SOURCE_", "CARGO_REGISTRIES_")) for key in os.environ):
+        return True
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for name in ("config.toml", "config"):
+        try:
+            if re.search(
+                r"^\s*\[(source|registries)\b",
+                (home / name).read_text(encoding="utf-8", errors="replace"),
+                re.MULTILINE,
+            ):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 class PublicRegistry:
     def __init__(self) -> None:
         self._session = requests.Session()
         self._session.headers["User-Agent"] = "bdt (bmsuisse devtools; https://github.com/bmsuisse/devtools)"
+        # Absolute end of all work: after it no request or subprocess starts, so threads left behind by
+        # `_map_until` finish within a request timeout and the process can exit inside a hook's 30 s.
+        self._hard_deadline = time.monotonic() + DEADLINE_SECS + 3.0
+
+    def _remaining(self) -> float:
+        return self._hard_deadline - time.monotonic()
 
     def _get(self, url: str) -> dict[str, Any] | None:
         """JSON of the URL, or None. One retry after a 429 (registry.npmjs.org throttles bursts)."""
         for attempt in range(2):
+            if self._remaining() <= 0:
+                return None
             try:
-                response = self._session.get(url, timeout=HTTP_TIMEOUT_SECS)
-                if response.status_code == 429 and attempt == 0:
+                response = self._session.get(url, timeout=min(HTTP_TIMEOUT_SECS, max(self._remaining(), 0.5)))
+                if response.status_code == 429 and attempt == 0 and self._remaining() > 1.5:
                     time.sleep(1.0)
                     continue
                 return response.json() if response.ok else None
@@ -395,7 +424,8 @@ class PublicRegistry:
     def pypi_resolve(self, spec: str, timeout: float) -> list[tuple[str, str]] | None:
         """Pinned (name, version) pairs `uv pip compile` resolves on public PyPI, or None if it can't."""
         uv = shutil.which("uv")
-        if uv is None:
+        timeout = min(timeout, self._remaining())
+        if uv is None or timeout <= 0:
             return None
         command = [uv, "pip", "compile", "-", "-q", "--no-header", "--no-annotate", "--no-build", "--no-config"]
         command += ["--default-index", "https://pypi.org/simple"]
@@ -407,7 +437,7 @@ class PublicRegistry:
                     input=spec + "\n",
                     capture_output=True,
                     text=True,
-                    timeout=max(timeout, 1.0),
+                    timeout=timeout,
                     cwd=tmp,
                     env=_public_index_env(),
                 )
@@ -437,6 +467,9 @@ class PublicRegistry:
         A throwaway crate depending on the package, declared the way `cargo add` would (version, features, default
         features): features change what gets built, so they change the tree, unlike Cargo.lock which lists them all.
         """
+        timeout = min(timeout, self._remaining())
+        if timeout <= 0 or _cargo_source_replaced():
+            return None
         search = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".cargo" / "bin")])
         cargo = shutil.which("cargo", path=search)
         req = install.version if install.version and _CARGO_REQ.fullmatch(install.version) else "*"
@@ -460,7 +493,7 @@ class PublicRegistry:
                     check=False,
                     capture_output=True,
                     text=True,
-                    timeout=max(timeout, 1.0),
+                    timeout=timeout,
                     cwd=tmp,
                     env={**os.environ, "CARGO_TERM_COLOR": "never"},
                 )
@@ -714,8 +747,13 @@ def check(candidates: list[Install], cwd: str, registry: Registry, limits: Limit
     todo = [
         i for i in dict.fromkeys(candidates) if not declared(i.name, cwd) and i.name.split("/", 1)[0] not in private
     ]
-    verdicts = (assess(i, registry, limits) for i in todo)
-    return [v for v in verdicts if v and v.heavy]
+    heavy: list[Verdict] = []
+    for install in todo:
+        if time.monotonic() >= limits.deadline:
+            break  # out of time: what is left is "not known to be heavy"
+        if (verdict := assess(install, registry, limits)) and verdict.heavy:
+            heavy.append(verdict)
+    return heavy
 
 
 def hook_answer(

@@ -386,3 +386,44 @@ def test_cargo_gets_the_crate_name_as_typed(monkeypatch: pytest.MonkeyPatch) -> 
     (install,) = installs("cargo add mime_guess@2 -F x")
     assert heavy.PublicRegistry().cargo_tree(install, 5.0) is None
     assert '"mime_guess" = { version = "2", features = ["x"], default-features = true }' in seen[0]
+
+
+def test_check_stops_starting_work_at_the_deadline() -> None:
+    reg = FakeRegistry()
+    reg.crates = {"a": crates(500), "b": crates(500)}
+    limits = Limits(deadline=time.monotonic() - 1)
+    assert check(installs("cargo add a b"), "/nonexistent", reg, limits) == []
+    assert reg.cargo_calls == []
+
+
+def test_registry_does_nothing_after_its_hard_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    reg = heavy.PublicRegistry()
+    monkeypatch.setattr(reg, "_hard_deadline", time.monotonic() - 1)
+    monkeypatch.setattr(reg._session, "get", lambda *a, **k: pytest.fail("no request after the deadline"))
+    monkeypatch.setattr(heavy.subprocess, "run", lambda *a, **k: pytest.fail("no subprocess after the deadline"))
+    (crate,) = installs("cargo add serde")
+    assert reg.npm_meta("react", None) is None
+    assert reg.pypi_resolve("requests", 30.0) is None
+    assert reg.cargo_tree(crate, 30.0) is None
+
+
+def test_cargo_is_not_asked_when_crates_io_is_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path))
+    monkeypatch.delenv("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", raising=False)
+    assert heavy._cargo_source_replaced() is False
+    (tmp_path / "config.toml").write_text('[source.crates-io]\nreplace-with = "mirror"\n')
+    assert heavy._cargo_source_replaced() is True
+    (tmp_path / "config.toml").write_text("[net]\nretry = 3\n")
+    assert heavy._cargo_source_replaced() is False
+    monkeypatch.setenv("CARGO_REGISTRIES_PRIVATE_INDEX", "sparse+https://example.com/")
+    assert heavy._cargo_source_replaced() is True
+
+
+def test_cli_hook_survives_an_unreadable_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Broken:
+        def read(self) -> str:
+            raise OSError("closed")
+
+    monkeypatch.setattr("bmsdna.devtools.deps.cli.sys.stdin", Broken())
+    result = runner.invoke(app, ["deps", "heavy", "--hook"])
+    assert result.exit_code == 0

@@ -1532,7 +1532,8 @@ it. It always exits 0 and prints nothing when there is no opinion.
 - **PyPI** trees are resolved with `uv pip compile` on public PyPI (every configured index is ignored); **npm** trees are
   walked through registry.npmjs.org with every range read as "latest", so those numbers are an estimate; **crates.io** trees
   come from `cargo tree -e normal,build` on a throwaway crate declared the way `cargo add` would (version, `--features`,
-  `--no-default-features`), host target only. The crate count does not see native builds (a bundled `duckdb`, `ring`).
+  `--no-default-features`), host target only; skipped when cargo is configured with a source replacement or a private
+  registry (the names would go there, not to crates.io). The crate count does not see native builds (a bundled `duckdb`, `ring`).
 - Package names go to these public registries only (what installing a public package does anyway). npm scopes mapped to a
   registry in a project or user `.npmrc` / `bunfig.toml` are never looked up; a private package that is none of the skipped
   kinds still has its name sent there (it does not exist on them).

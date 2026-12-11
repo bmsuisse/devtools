@@ -281,7 +281,11 @@ def heavy(
     be heavy". Exit 0 none is heavy, 1 one is, 2 setup error. Meant for agents: an install of such a package is the
     user's decision (`bdt deps heavy --hook` is wired into the skills repo's coding plugin)."""
     if hook:
-        answer = heavy_mod.run_hook(sys.stdin.read())
+        try:
+            payload = sys.stdin.read()
+        except OSError, ValueError:  # a hook never fails its tool call
+            return
+        answer = heavy_mod.run_hook(payload)
         if answer:
             typer.echo(answer)
         return
