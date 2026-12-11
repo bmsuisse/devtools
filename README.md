@@ -1527,7 +1527,11 @@ stdin and answers `permissionDecision: ask` when a Bash command (`uv add`, `uv p
 looked at: a package already named in the nearest manifest is skipped, and a manifest edit is compared with the file before
 it. It always exits 0 and prints nothing when there is no opinion.
 
-- **Skipped without a lookup:** the stack `init-app-stack` installs (`APPROVED`), our own packages (`bmsdna-*`, `@bmsuisse/*`,
+- **Always asked, with a reason** (static lists in `deps/heavy.py`): NiceGUI (build a real React app with `init-app-stack`),
+  langchain / langgraph and their family (we prefer pydantic-ai), pdfjs-dist / react-pdf (render PDFs on the server with
+  Typst), docling, and crates that compile C/C++ (`duckdb` with `bundled`, `openssl` with `vendored`, `v8`, `rdkafka`, ...).
+- **Skipped without a lookup:** the stack `init-app-stack` installs plus what the owner approved (pydantic-ai, fastmcp,
+  azure-monitor-opentelemetry, react-native) (`APPROVED`), our own packages (`bmsdna-*`, `@bmsuisse/*`,
   ...), and common packages measured light (`KNOWN_LIGHT`; not when the spec has extras such as `uvicorn[standard]`).
 - **PyPI** trees are resolved with `uv pip compile` on public PyPI (every configured index is ignored); **npm** trees are
   walked through registry.npmjs.org with every range read as "latest", so those numbers are an estimate; **crates.io** trees

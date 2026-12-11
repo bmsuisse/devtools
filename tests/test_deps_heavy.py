@@ -427,3 +427,35 @@ def test_cli_hook_survives_an_unreadable_stdin(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr("bmsdna.devtools.deps.cli.sys.stdin", Broken())
     result = runner.invoke(app, ["deps", "heavy", "--hook"])
     assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("command", "word"),
+    [
+        ("uv add nicegui", "init-app-stack"),
+        ("uv add langchain", "pydantic-ai"),
+        ("uv add langgraph-checkpoint-sqlite langchain_openai", "pydantic-ai"),
+        ("uv add docling", "torch"),
+        ("bun add pdfjs-dist", "Typst"),
+        ("bun add react-pdf", "Typst"),
+        ("cargo add docling", "crates"),
+        ("cargo add v8", "V8"),
+        ("cargo add duckdb -F bundled", "10+ minutes"),
+        ("cargo add openssl --features vendored", "OpenSSL"),
+    ],
+)
+def test_always_ask_with_the_owners_reason(command: str, word: str) -> None:
+    found = verdicts(command, NoNetwork())
+    assert found and all(v.heavy and word in v.summary for v in found)
+
+
+@pytest.mark.parametrize("command", ["uv add pydantic-ai fastmcp azure-monitor-opentelemetry", "bun add react-native"])
+def test_owner_approved_packages_are_never_asked(command: str) -> None:
+    assert verdicts(command, NoNetwork()) == []
+
+
+def test_native_build_features_only_count_when_the_feature_is_on() -> None:
+    reg = FakeRegistry()
+    reg.crates = {"duckdb": crates(100), "openssl": crates(10)}
+    assert verdicts("cargo add duckdb", reg) == []
+    assert verdicts("cargo add openssl -F vendored-extra", reg) == []

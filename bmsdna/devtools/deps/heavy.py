@@ -4,7 +4,8 @@ Meant for agents: an install of such a package is a decision for the user (`--ho
 hook that answers `ask`). "Heavy" is one of
 
 - the package is on `STATIC_HEAVY_PYPI` / `STATIC_HEAVY_NPM` (known giants, no network needed),
-- the package is on `PREFER_DUCKDB` (dataframe libraries: DuckDB is usually the better fit, so the user decides),
+- the package is on `PREFER_DUCKDB` (dataframe libraries: DuckDB is usually the better fit, so the user decides), is
+  langchain / langgraph (we prefer pydantic-ai), or is discouraged for another reason on the static lists,
 - its resolved tree has more than `max_packages` packages,
 - the tree's artifacts add up to more than `max_mb` MB.
 
@@ -48,6 +49,8 @@ HTTP_TIMEOUT_SECS = 8.0
 MB = 1024 * 1024
 
 STATIC_HEAVY_PYPI: dict[str, str] = {
+    "nicegui": "NiceGUI is no longer used: build a real React app with the init-app-stack skill",
+    "docling": "document conversion, pulls torch and ML models",
     "torch": "PyTorch (~1 GB with CUDA)",
     "torchvision": "PyTorch vision (pulls torch)",
     "torchaudio": "PyTorch audio (pulls torch)",
@@ -61,6 +64,8 @@ STATIC_HEAVY_PYPI: dict[str, str] = {
     "onnxruntime-gpu": "ONNX Runtime GPU (~300 MB)",
 }
 STATIC_HEAVY_NPM: dict[str, str] = {
+    "pdfjs-dist": "36 MB; usually better to render PDFs on the server with Typst (pdf-typst skill)",
+    "react-pdf": "pulls pdfjs-dist; usually better to render PDFs on the server with Typst (pdf-typst skill)",
     "electron": "Electron downloads a full Chromium (~200 MB)",
     "cypress": "Cypress downloads a ~500 MB binary",
     "puppeteer": "Puppeteer downloads Chromium (~170 MB)",
@@ -70,6 +75,12 @@ STATIC_HEAVY_NPM: dict[str, str] = {
 PREFER_DUCKDB_REASON = "DuckDB is usually the better fit (SQL over files and dataframes, see the duckdb skill)"
 PREFER_DUCKDB = {"pandas", "polars", "polars-lts-cpu", "polars-u64-idx", "modin"}
 STATIC_HEAVY_CRATES: dict[str, str] = {
+    "docling": "document conversion, about 180 crates with minimal features, 320 by default",
+    "v8": "downloads or compiles V8, minutes to build",
+    "ort": "downloads ONNX Runtime binaries",
+    "rdkafka": "compiles librdkafka (C), minutes to build",
+    "whisper-rs": "compiles whisper.cpp (C++), minutes to build",
+    "llama-cpp-2": "compiles llama.cpp (C++), minutes to build",
     "bevy": "game engine, hundreds of crates and minutes to compile",
     "tauri": "desktop app framework, hundreds of crates",
     "datafusion": "query engine, hundreds of crates",
@@ -77,7 +88,15 @@ STATIC_HEAVY_CRATES: dict[str, str] = {
     "tch": "libtorch bindings, downloads ~2 GB",
 }
 PREFER_DUCKDB_CRATES = {"polars"}
-# What `init-app-stack` installs (templates/ and scripts/create.py of the skills repo): approved, never asked about.
+# Crates that are small to resolve but compile a lot of C/C++ when a feature is on: (crate, feature) -> reason.
+NATIVE_BUILD_FEATURES: dict[tuple[str, str], str] = {
+    ("duckdb", "bundled"): "feature bundled compiles DuckDB (C++), 10+ minutes",
+    ("openssl", "vendored"): "feature vendored builds OpenSSL from source, minutes",
+    ("openssl-sys", "vendored"): "feature vendored builds OpenSSL from source, minutes",
+    ("libsqlite3-sys", "bundled-sqlcipher-vendored-openssl"): "builds SQLCipher and OpenSSL from source, minutes",
+}
+# Approved, never asked about: what `init-app-stack` installs (templates/ and scripts/create.py of the skills repo) plus
+# what the owner approved on 2026-12-11 (pydantic-ai, fastmcp, azure-monitor-opentelemetry, react-native).
 # `bmsdna-*` and `@bmsuisse/*` are ours (INTERNAL_PREFIXES). Keep in sync when the templates change.
 APPROVED: dict[Ecosystem, frozenset[str]] = {
     "PyPI": frozenset(
@@ -88,6 +107,9 @@ APPROVED: dict[Ecosystem, frozenset[str]] = {
             "pydantic-settings",
             "pytest",
             "pytest-asyncio",
+            "pydantic-ai",
+            "fastmcp",
+            "azure-monitor-opentelemetry",
             "ruff",
             "ty",
             "typer",
@@ -119,6 +141,7 @@ APPROVED: dict[Ecosystem, frozenset[str]] = {
             "lucide-react",
             "react",
             "react-dom",
+            "react-native",
             "tailwind-merge",
             "tailwindcss",
             "tw-animate-css",
@@ -333,7 +356,7 @@ KNOWN_LIGHT: dict[Ecosystem, frozenset[str]] = {
             "react-native-safe-area-context",
             "react-native-svg",
             "react-native-web",
-            "react-pdf",
+            "",
             "sonner",
             "typescript-eslint",
             "vega-embed",
@@ -345,6 +368,8 @@ KNOWN_LIGHT: dict[Ecosystem, frozenset[str]] = {
     ),
     "crates.io": frozenset(),
 }
+PREFER_PYDANTIC_AI_REASON = "we prefer pydantic-ai for agents and LLM apps over langchain / langgraph"
+PREFER_PYDANTIC_AI_PREFIXES = ("langchain", "langgraph")  # the whole family: langchain-openai, langgraph-checkpoint-...
 STATIC_HEAVY_PREFIXES = ("nvidia-",)  # CUDA wheels, hundreds of MB each
 INTERNAL_PREFIXES = ("bmsdna-", "@bmsuisse/")
 INTERNAL_NAMES = {"pgdevkit", "arrowbricks", "onetrade-mock", "tree-sitter-cal", "playwright-bun-unofficial"}
@@ -532,9 +557,12 @@ def static_reason(install: Install) -> str | None:
     if install.ecosystem == "crates.io":
         if install.name in PREFER_DUCKDB_CRATES:
             return PREFER_DUCKDB_REASON
-        return STATIC_HEAVY_CRATES.get(install.name)
+        native = (NATIVE_BUILD_FEATURES.get((install.name, f)) for f in install.features)
+        return STATIC_HEAVY_CRATES.get(install.name) or next((r for r in native if r), None)
     if reason := STATIC_HEAVY_PYPI.get(install.name):
         return reason
+    if install.name.startswith(PREFER_PYDANTIC_AI_PREFIXES):
+        return PREFER_PYDANTIC_AI_REASON
     if install.name.startswith(STATIC_HEAVY_PREFIXES):
         return "NVIDIA CUDA wheel (hundreds of MB)"
     return PREFER_DUCKDB_REASON if install.name in PREFER_DUCKDB else None
@@ -597,7 +625,7 @@ def assess(install: Install, registry: Registry, limits: Limits | None = None) -
     """The verdict for one package, or None when it can't be told (unknown, not public, offline)."""
     limits = limits or Limits()
     if install.name in APPROVED[install.ecosystem]:
-        return Verdict(install.name, False, f"{install.name}: approved (the init-app-stack stack)")
+        return Verdict(install.name, False, f"{install.name}: approved")
     if is_internal(install.name):
         return Verdict(install.name, False, f"{install.name}: ours")
     if reason := static_reason(install):
@@ -773,7 +801,7 @@ def hook_answer(
     if not heavy:
         return None
     reason = (
-        "Heavy dependency, please confirm: " + "; ".join(v.summary for v in heavy) + ". "
+        "Please confirm this dependency: " + "; ".join(v.summary for v in heavy) + ". "
         "Approve only if this is really needed; a smaller alternative or an existing dependency is usually enough."
     )
     return {
