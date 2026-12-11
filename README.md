@@ -1506,6 +1506,28 @@ up. `--exempt NAME` (repeatable, `group:artifact` for Maven) lets one package th
 security fix younger than the cooldown, as for uv and bun. Exit 0 none inside the cooldown (or all exempt), 1 a version
 inside it, 2 setup error, 3 a release time could not be read; a version without a public release time is listed, not failed.
 
+## `bdt deps heavy`
+
+Fat dependencies are the user's decision, not an agent's. `bdt deps heavy PACKAGE...` (`--ecosystem PyPI|npm`) says whether a
+package is heavy: on a short list of known giants (torch, tensorflow, electron, ...), a dataframe library DuckDB should
+replace (pandas, polars, modin), a resolved tree of more than `--max-packages` (30) packages, or more than `--max-mb`
+(150) MB of artifacts. Exit 0 none is heavy, 1 one is, 2 setup error.
+
+```bash
+bdt deps heavy torch pandas fastapi          # HEAVY torch ..., HEAVY pandas: DuckDB ..., ok fastapi: about 11 packages, 3 MB
+bdt deps heavy --ecosystem npm react-scripts
+```
+
+`--hook` is a Claude Code `PreToolUse` hook (the skills repo's `coding` plugin wires it up): it reads the hook JSON on
+stdin and answers `permissionDecision: ask` when a Bash command (`uv add`, `uv pip install`, `uv run --with`, `pip install`,
+`bun|npm|pnpm|yarn add|install`, `bunx|npx`) or an edit of `package.json` / `pyproject.toml` / `requirements*.txt` adds a
+heavy package, so the user sees the numbers and confirms. It always exits 0 and prints nothing when there is no opinion.
+Python trees are resolved with `uv pip compile` on public PyPI (every configured index is ignored); npm trees are walked
+through registry.npmjs.org with every range read as "latest", so those numbers are an estimate. Packages already named in the
+nearest `pyproject.toml` / `package.json`, our own packages (`bmsdna-*`, `@bmsuisse/*`, ...) and npm scopes mapped to a
+registry in `.npmrc` / `bunfig.toml` are never looked up. Offline, a timeout or an unknown package means "not known to be
+heavy", never a block.
+
 `advisories` queries [OSV](https://osv.dev) (GHSA, PYSEC and the OpenSSF `MAL-` malicious-package advisories) and the
 CISA KEV feed, groups aliases (GHSA = PYSEC = CVE) and reports per locked package one status. The maintenance skill's
 cooldown exception flow (`references/audit.md`) acts on it:
