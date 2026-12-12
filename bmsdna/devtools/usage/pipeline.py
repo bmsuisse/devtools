@@ -167,7 +167,9 @@ def ingest(con: duckdb.DuckDBPyConnection, sources: dict[str, Path], rebuild: bo
     listed is left alone (its cached rows stay, they are just not analysed, see `build`).
     """
     con.execute(_sql("00_schema.sql"))
-    row = con.execute("SELECT value FROM cache_meta WHERE key = 'version'").fetchone()
+    # fetchall, not fetchone: duckdb 2 refuses further work on a connection with a half-read result
+    rows = con.execute("SELECT value FROM cache_meta WHERE key = 'version'").fetchall()
+    row = rows[0] if rows else None
     if rebuild or (row and row[0] != CACHE_VERSION):
         for table in (*REC_TABLES, "src_files"):
             con.execute(f"DELETE FROM {table}")

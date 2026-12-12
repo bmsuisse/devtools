@@ -107,7 +107,9 @@ def analyze(
         file=sys.stderr,
     )
 
-    summary = con.execute("SELECT * FROM v_summary").fetchone()
+    # fetchall, not fetchone: duckdb 2 refuses further work on a connection with a half-read result
+    summary_rows = con.execute("SELECT * FROM v_summary").fetchall()
+    summary = summary_rows[0] if summary_rows else None
     if not summary or not summary[2]:
         print("No sessions in scope. Nothing used dev-workflow in these logs (try --scope all)?", file=sys.stderr)
         raise typer.Exit(1)
@@ -121,7 +123,8 @@ def analyze(
     con.sql(
         'SELECT provider, msgs AS turns, tokens, round(cost, 2) AS usd, round(pct_tokens, 1) AS "% tokens" FROM v_providers'
     ).show(max_width=200)
-    unpriced = con.execute("SELECT unpriced_msgs, unpriced_models FROM v_summary").fetchone()
+    unpriced_rows = con.execute("SELECT unpriced_msgs, unpriced_models FROM v_summary").fetchall()
+    unpriced = unpriced_rows[0] if unpriced_rows else None
     if unpriced and unpriced[0]:
         print(
             f"Note: {unpriced[0]} turns of {unpriced[1]} have no price, so they are missing from the cost columns. "
