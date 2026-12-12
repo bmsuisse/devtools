@@ -99,16 +99,21 @@ def project_roots(repo: Path) -> list[Path]:
 
     Unlike `repo` itself, a configured nested project is *not* also gated
     on `has_pgdevkit_project()` -- being named in `db_nested_projects` at
-    all is the opt-in. pgdevkit's own `load_config()` falls back to the
-    directory name whenever a `[tool.pgdevkit]` section is missing (as long
-    as *some* pyproject.toml exists there), and real nested projects rely
-    on exactly that: MDMApp's actual `akeneo_editor/pyproject.toml` has no
-    `[tool.pgdevkit]` section at all, yet its own tests call
-    `pgdevkit.testdb.ensure_testdb()` directly and it works, resolving to
-    project name "akeneo_editor" via the directory-name fallback. Requiring
-    an explicit section here too would silently exclude it."""
+    all is the opt-in, and pgdevkit's own `load_config()` decides what it
+    resolves to: its own `[tool.pgdevkit]` section if it has one; else (pgdevkit >= 0.20) the nearest
+    section above it, i.e. the parent's, so it then shares the parent's DB names; else
+    the directory name, as long as *some* pyproject.toml exists there."""
     roots = [repo] if has_pgdevkit_project(repo) else []
-    roots += [nested_root for nested in db_nested_projects(repo) if (nested_root := repo / nested).is_dir()]
+    seen = {load_config(repo).root} if roots else set()
+    for nested in db_nested_projects(repo):
+        nested_root = repo / nested
+        if not nested_root.is_dir():
+            continue
+        config_root = load_config(nested_root).root
+        if config_root in seen:  # resolves to a config already covered: the parent's, see above
+            continue
+        seen.add(config_root)
+        roots.append(nested_root)
     return roots
 
 

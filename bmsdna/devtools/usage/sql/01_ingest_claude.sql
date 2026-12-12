@@ -33,7 +33,7 @@ SELECT filename, 'claude', thread_id, session_id, ts, is_sidechain,
     coalesce(TRY_CAST(json_extract_string(message, '$.usage.cache_creation_input_tokens') AS BIGINT), 0),
     coalesce(TRY_CAST(json_extract_string(message, '$.usage.cache_creation.ephemeral_1h_input_tokens') AS BIGINT), 0),
     to_json(list_filter(from_json(json_extract(message, '$.content'), '["JSON"]'),
-                        b -> json_extract_string(b, '$.type') = 'tool_use')),
+                        lambda b: json_extract_string(b, '$.type') = 'tool_use')),
     cwd
 FROM raw
 WHERE type = 'assistant' AND json_extract_string(message, '$.id') IS NOT NULL;

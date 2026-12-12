@@ -951,8 +951,10 @@ project's DB), so that stays configured here:
 ```toml
 [tool.bdt.worktree]
 db_nested_projects = ["akeneo_editor"]  # a wholly separate per-branch DB,
-                                         # its own (possibly section-less)
-                                         # pyproject.toml, sharing this
+                                         # its own pyproject.toml with its own
+                                         # [tool.pgdevkit] section (pgdevkit >= 0.20
+                                         # gives a section-less one the parent's
+                                         # config and DB names), sharing this
                                          # worktree's branch
 ```
 

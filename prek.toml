@@ -10,7 +10,7 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "v0.17.4"  # keep equal to the ruff version in uv.lock
+rev = "v0.17.6"  # keep equal to the ruff version in uv.lock
 hooks = [
     { id = "ruff-check", args = ["--fix"] },
     { id = "ruff-format" },
