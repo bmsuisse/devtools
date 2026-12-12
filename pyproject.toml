@@ -45,7 +45,7 @@ bdt = "bmsdna.devtools.cli:app"
 
 [dependency-groups]
 dev = [
-    "ty>=0.0.100",
+    "ty>=1.2.0",
     "ruff>=0.17.6",
 ]
 test = [
