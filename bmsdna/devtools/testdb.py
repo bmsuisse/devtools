@@ -104,7 +104,16 @@ def project_roots(repo: Path) -> list[Path]:
     section above it, i.e. the parent's, so it then shares the parent's DB names; else
     the directory name, as long as *some* pyproject.toml exists there."""
     roots = [repo] if has_pgdevkit_project(repo) else []
-    roots += [nested_root for nested in db_nested_projects(repo) if (nested_root := repo / nested).is_dir()]
+    seen = {load_config(repo).root} if roots else set()
+    for nested in db_nested_projects(repo):
+        nested_root = repo / nested
+        if not nested_root.is_dir():
+            continue
+        config_root = load_config(nested_root).root
+        if config_root in seen:  # resolves to a config already covered: the parent's, see above
+            continue
+        seen.add(config_root)
+        roots.append(nested_root)
     return roots
 
 

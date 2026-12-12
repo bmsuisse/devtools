@@ -103,11 +103,9 @@ def test_project_roots_includes_a_configured_nested_project_that_has_its_own_pgd
     assert project_roots(tmp_path) == [tmp_path, nested]
 
 
-def test_project_roots_includes_a_configured_nested_project_with_no_pgdevkit_section_at_all(tmp_path) -> None:
-    # Mirrors MDMApp's real akeneo_editor/: a pyproject.toml with no
-    # [tool.pgdevkit] section of its own at all. Being named in
-    # db_nested_projects is itself the opt-in -- pgdevkit's own
-    # load_config() falls back to the directory name for the rest.
+def test_project_roots_skips_a_nested_project_that_resolves_to_the_parents_config(tmp_path) -> None:
+    # pgdevkit >= 0.20: a nested pyproject.toml without its own [tool.pgdevkit] section inherits the parent's
+    # section, so it is the same project and must not be listed (and orphan-dropped) twice.
     write_pyproject(
         tmp_path, '[tool.pgdevkit]\nname = "mdm"\n\n[tool.bdt.worktree]\ndb_nested_projects = ["akeneo_editor"]\n'
     )
@@ -115,7 +113,17 @@ def test_project_roots_includes_a_configured_nested_project_with_no_pgdevkit_sec
     nested.mkdir()
     write_pyproject(nested, '[project]\nname = "akeneo-editor"\n')
 
-    assert project_roots(tmp_path) == [tmp_path, nested]
+    assert project_roots(tmp_path) == [tmp_path]
+
+
+def test_project_roots_includes_a_configured_nested_project_when_no_pyproject_above_has_a_section(tmp_path) -> None:
+    # No [tool.pgdevkit] anywhere up the tree: pgdevkit falls back to the nested directory's name.
+    write_pyproject(tmp_path, '[tool.bdt.worktree]\ndb_nested_projects = ["akeneo_editor"]\n')
+    nested = tmp_path / "akeneo_editor"
+    nested.mkdir()
+    write_pyproject(nested, '[project]\nname = "akeneo-editor"\n')
+
+    assert project_roots(tmp_path) == [nested]
 
 
 def test_project_roots_excludes_a_configured_nested_project_directory_that_does_not_exist(tmp_path) -> None:
