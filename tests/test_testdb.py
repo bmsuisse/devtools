@@ -176,10 +176,10 @@ def test_workspace_db_names_includes_a_configured_nested_project_on_the_same_bra
     assert workspace_db_names(repo) == {"mdm_my_feature", "akeneo_editor_my_feature"}
 
 
-def test_workspace_db_names_includes_a_nested_project_with_no_pgdevkit_section_at_all(tmp_path) -> None:
-    # Mirrors the real MDMApp/akeneo_editor case exactly (see project_roots'
-    # docstring): the nested project's pyproject.toml has no
-    # [tool.pgdevkit] section, only a bare [project] table.
+def test_workspace_db_names_nested_project_with_no_pgdevkit_section_shares_the_parents_databases(tmp_path) -> None:
+    # pgdevkit >= 0.20 looks for the [tool.pgdevkit] section above a workspace member's own pyproject.toml
+    # (pgdevkit #75), so a nested project without a section of its own resolves to the parent's config and DB names;
+    # the old directory-name fallback only applies when no pyproject up the tree has the section.
     repo = init_git_repo(tmp_path / "repo", branch="my-feature")
     write_pyproject(
         repo, '[tool.pgdevkit]\nname = "mdm"\n\n[tool.bdt.worktree]\ndb_nested_projects = ["akeneo_editor"]\n'
@@ -188,7 +188,7 @@ def test_workspace_db_names_includes_a_nested_project_with_no_pgdevkit_section_a
     nested.mkdir()
     write_pyproject(nested, '[project]\nname = "akeneo-editor"\n')
 
-    assert workspace_db_names(repo) == {"mdm_my_feature", "akeneo_editor_my_feature"}
+    assert workspace_db_names(repo) == {"mdm_my_feature"}
 
 
 def test_workspace_db_names_empty_when_not_a_pgdevkit_project(tmp_path) -> None:
