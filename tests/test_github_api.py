@@ -67,6 +67,7 @@ def test_ok_status_is_returned_not_raised(monkeypatch) -> None:
 
 
 def test_network_error_exits(monkeypatch) -> None:
+    monkeypatch.setattr(github_api, "RETRY_BACKOFF_SECS", 0)
     client = GitHubClient("tok", "o", "r")
 
     def boom(*a, **k):
