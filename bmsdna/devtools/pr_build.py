@@ -1565,7 +1565,8 @@ def _status(
             # polling for a build would never end -- fail instead of hanging. With a policy the
             # build just hasn't been queued yet (e.g. right after a push), so keep waiting.
             # Checked once per run: the policy doesn't change between polls, and each lookup is two API calls.
-            if wait and target_branch and not policy_checked:
+            settled = not wait or pr_status == "completed"  # a merged PR gets no build later either
+            if wait and not settled and target_branch and not policy_checked:
                 policy_checked = True
                 missing_policy = lacks_build_policy(session, remote, target_branch)
             else:
@@ -1576,8 +1577,10 @@ def _status(
                     "will ever run -- `--wait` would poll forever. Add a Build validation branch policy, or "
                     "drop --wait."
                 )
-            if not wait:
+            if settled:
                 print(msg)
+                if wait and (outcome := merge_outcome(session, remote, pr, deadline)):
+                    print(outcome)
                 # No PR-triggered builds at all is itself a settled state (e.g. this
                 # project's only pipeline triggers on a push to the target branch, not
                 # on the PR's own merge/source refs) -- exactly when a deploy-build hint
