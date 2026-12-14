@@ -541,3 +541,33 @@ def test_run_wait_still_waits_past_builds_of_an_older_push(monkeypatch) -> None:
 
     with pytest.raises(WaitedError):
         run(AdoRemote("myorg", "MyProj", "myrepo"), pat=None, target_branch="main", wait=True)
+
+
+def test_run_wait_on_a_merged_pr_reports_its_builds_instead_of_waiting(monkeypatch, capsys) -> None:
+    """Regression: the source branch of a merged PR is gone (head unknown), so every finished build looked like a
+    leftover of an earlier push and `--wait` waited for a new build that never comes."""
+    _wait_env(monkeypatch, [_done(11, MERGE, 1)], None)
+    monkeypatch.setattr("bmsdna.devtools.pr_build.get_pr", lambda *a, **k: {**CURRENT_PR, "status": "completed"})
+    monkeypatch.setattr("bmsdna.devtools.pr_build.time.sleep", lambda s: pytest.fail("must not wait for a new build"))
+    monkeypatch.setattr("bmsdna.devtools.cli_tools.time.sleep", lambda s: pytest.fail("must not wait for a new build"))
+
+    run(AdoRemote("myorg", "MyProj", "myrepo"), pat=None, target_branch="main", wait=True)
+
+    out = capsys.readouterr().out
+    assert "waiting for new build" not in out
+    assert "is merged" in out
+
+
+def test_run_wait_on_a_merged_pr_without_builds_does_not_wait(monkeypatch, capsys) -> None:
+    _wait_env(monkeypatch, [], None)
+    monkeypatch.setattr("bmsdna.devtools.pr_build.get_pr", lambda *a, **k: {**CURRENT_PR, "status": "completed"})
+    monkeypatch.setattr("bmsdna.devtools.pr_build.lacks_build_policy", lambda *a, **k: False)
+    monkeypatch.setattr("bmsdna.devtools.pr_build.deploy_build_hint", lambda *a, **k: None)
+    monkeypatch.setattr("bmsdna.devtools.pr_build.time.sleep", lambda s: pytest.fail("must not wait"))
+    monkeypatch.setattr("bmsdna.devtools.cli_tools.time.sleep", lambda s: pytest.fail("must not wait"))
+
+    run(AdoRemote("myorg", "MyProj", "myrepo"), pat=None, target_branch="main", wait=True)
+
+    out = capsys.readouterr().out
+    assert "No builds found" in out
+    assert "is merged" in out
