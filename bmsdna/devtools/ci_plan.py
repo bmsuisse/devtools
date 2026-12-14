@@ -19,6 +19,13 @@ Cargo.toml for a Rust project; the table must exist, even if empty; everything i
     [tool.bdt.ci.plan.paths]        # non-test files an area owns: changing them infers that area, not everything
     infra = ["infra/**"]            # built-in default when the repo has an infra/ folder (areas may have no tests)
 
+    [tool.bdt.ci.plan.graph]        # who depends on whom (modules, apps): a change also selects every dependent's area
+    file = "LAYERS.toml"            # an existing declaration: its table `nodes` has one sub-table per node ...
+    nodes = "units"
+    edges = "declared"              # ... whose list `edges` names the nodes it depends on (or inline: [...graph.depends_on])
+    owns = ["modules/{node}/**", "apps/{node}/**"]  # files of a node; node `route-planning` is the area `route_planning`
+    self = "bms"                    # the node this plan belongs to: nodes it does not depend on are another project's code
+
 Monorepo: run the command in the project's folder (the one with the pyproject.toml / bdt.toml / workspace Cargo.toml). Changed files are matched relative
 to that folder, so a file outside it is a `../` path: own it with `paths` (`infra = ["../infra/**"]`) or ignore it with
 `non_code` (`["../other-app/**"]`); any other file outside it (a shared folder) still selects everything.
@@ -36,7 +43,7 @@ Labels: `test-<area>`, `test-full` (everything), `test-none` (no tests; lint and
    full suite whatever its label, anything else is tested like a PR into `dev`. No base check: they may carry any code.
    Code reaches `main` once it ran on a real test server: `uat` / `stage` -> `main` is a promotion like `test` -> `main`,
    and a `cherry/*` port to `main` may pick its commits from `test`, `uat` or `stage`.
-3. PR labels decide. Without a usable label the changed files decide (`on_missing = "infer"`): nothing changed or
+3. PR labels decide (with a `graph`, an area label also selects the areas of its dependents). Without a usable label the changed files decide (`on_missing = "infer"`): nothing changed or
    only `non_code` files -> none, only files an area owns (its tests, or `paths`) -> those areas, any other file ->
    everything. An area without tests (such as `infra`) selects nothing to run: `runTests` stays true, every tier is off.
 4. Anything unreadable (label API, change list) selects everything.
@@ -44,6 +51,7 @@ Labels: `test-<area>`, `test-full` (everything), `test-none` (no tests; lint and
 
 import glob
 import shlex
+import tomllib
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -163,6 +171,62 @@ class Tier:
         return [f"{self.dir}/{a}" for a in self.areas(root) if a in selected]
 
 
+def area_name(node: str) -> str:
+    """The area of a node: the same name with `_` for `-` (the folder of its tests; the label spells it with `-`)."""
+    return node.replace("-", "_")
+
+
+@dataclass(frozen=True)
+class Graph:
+    """Who depends on whom: modules and apps as nodes, `edges[node]` = the nodes it depends on directly. A node is the
+    area of the same name (`area_name`), if the project has one. `owns` are glob templates of the files a node owns
+    (`{node}` = its name, relative to the project folder like `paths`); `own_node` is the node the plan belongs to."""
+
+    edges: Mapping[str, frozenset[str]]
+    owns: tuple[str, ...] = ()
+    own_node: str | None = None
+
+    @property
+    def nodes(self) -> frozenset[str]:
+        return frozenset(self.edges).union(*self.edges.values())
+
+    def dependents(self, node: str) -> frozenset[str]:
+        """Every node that depends on `node`, directly or through others (not `node` itself unless it is in a cycle)."""
+        found: set[str] = set()
+        todo = [node]
+        while todo:
+            current = todo.pop()
+            for candidate, needs in self.edges.items():
+                if current in needs and candidate not in found:
+                    found.add(candidate)
+                    todo.append(candidate)
+        return frozenset(found)
+
+    def owners(self, path: str) -> frozenset[str]:
+        """The nodes owning a file, except the plan's own node: its files are the project's own and go through the
+        tiers (an app's tests are owned by their area, anything else of the app by nobody, which runs everything)."""
+        pure = PurePosixPath(path)
+        return frozenset(
+            node
+            for node in self.nodes
+            if node != self.own_node
+            and any(pure.full_match(template.replace("{node}", glob.escape(node))) for template in self.owns)
+        )
+
+    def concerns(self, node: str) -> bool:
+        """Does the project depend on `node`? Without an own node everything counts."""
+        return self.own_node is None or self.own_node in self.dependents(node)
+
+    def with_dependents(self, areas: Iterable[str]) -> frozenset[str]:
+        """The areas plus those of every node depending on one of them (as names; they may not exist in a tier)."""
+        names = set(areas)
+        wanted = set(names)
+        for node in self.nodes:
+            if area_name(node) in names:
+                wanted.update(area_name(d) for d in self.dependents(node))
+        return frozenset(wanted)
+
+
 @dataclass(frozen=True)
 class PlanConfig:
     root: Path
@@ -171,6 +235,7 @@ class PlanConfig:
     non_code: tuple[str, ...] = ()
     paths: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     release_branches: tuple[str, ...] = DEFAULT_RELEASE_BRANCHES
+    graph: Graph | None = None
 
     def all_areas(self) -> set[str]:
         """Areas with tests in a tier, plus areas that only own paths (such as `infra`, which may have no tests)."""
@@ -223,6 +288,48 @@ def _translations_file(start: Path | None) -> str | None:
     return PurePosixPath(file).as_posix()
 
 
+def _graph(raw: object, root: Path) -> Graph | None:
+    """`[tool.bdt.ci.plan.graph]`: the edges from `depends_on` (a table node -> list of nodes) and/or from the table
+    `nodes` of the TOML `file` (each sub-table's list `edges`, default `depends_on`)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("[tool.bdt.ci.plan.graph] must be a table")
+    edges: dict[str, set[str]] = {}
+    inline = raw.get("depends_on", {})
+    if not isinstance(inline, dict):
+        raise ValueError("[tool.bdt.ci.plan.graph] depends_on must be a table of node lists")
+    for node, needs in inline.items():
+        edges.setdefault(str(node), set()).update(_strings(needs, f"graph.depends_on.{node}"))
+    if "file" in raw:
+        edges_key = raw.get("edges", "depends_on")
+        file, nodes_key = raw["file"], raw.get("nodes")
+        if not (isinstance(file, str) and isinstance(nodes_key, str) and isinstance(edges_key, str)):
+            raise ValueError("[tool.bdt.ci.plan.graph] file, nodes and edges must be strings (`nodes` is required)")
+        try:
+            declaration = tomllib.loads((root / file).read_text("utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise ValueError(f"[tool.bdt.ci.plan.graph] file {file} cannot be read: {error}") from error
+        table: object = declaration
+        for part in nodes_key.split("."):
+            table = table.get(part) if isinstance(table, dict) else None
+        if not isinstance(table, dict):
+            raise ValueError(f"[tool.bdt.ci.plan.graph] {file} has no table `{nodes_key}`")
+        for node, body in table.items():
+            needs = body.get(edges_key, []) if isinstance(body, dict) else None
+            edges.setdefault(str(node), set()).update(_strings(needs, f"{file} {nodes_key}.{node}.{edges_key}"))
+    owns = _strings(raw.get("owns", []), "graph.owns")
+    if any("{node}" not in template for template in owns):
+        raise ValueError("[tool.bdt.ci.plan.graph] every `owns` template needs the placeholder {node}")
+    own_node = raw.get("self")
+    if own_node is not None and not isinstance(own_node, str):
+        raise ValueError("[tool.bdt.ci.plan.graph] self must be a node name")
+    graph = Graph({node: frozenset(needs) for node, needs in edges.items()}, owns, own_node)
+    if own_node is not None and own_node not in graph.nodes:
+        raise ValueError(f"[tool.bdt.ci.plan.graph] self = {own_node!r} is not a node of the graph")
+    return graph
+
+
 def load_plan_config(start: Path | None = None) -> PlanConfig | None:
     """`[tool.bdt.ci.plan]` (`[ci.plan]` in bdt.toml, `[workspace.metadata.bdt.ci.plan]` in Cargo.toml), or None when the table is absent (the feature is opt-in per repo)."""
     raw = load_bdt_table("ci", start).get("plan")
@@ -243,6 +350,7 @@ def load_plan_config(start: Path | None = None) -> PlanConfig | None:
         paths.setdefault(INFRA_AREA, ("infra/**",))
     non_code = _strings(raw.get("non_code", []), "non_code")
     release_branches = _strings(raw.get("release_branches", list(DEFAULT_RELEASE_BRANCHES)), "release_branches")
+    graph = _graph(raw.get("graph"), project_root)
     if translations := _translations_file(start):
         non_code += (glob.escape(translations),)
     config = PlanConfig(
@@ -252,6 +360,7 @@ def load_plan_config(start: Path | None = None) -> PlanConfig | None:
         non_code=non_code,
         paths=paths,
         release_branches=release_branches,
+        graph=graph,
     )
     if clash := sorted(config.all_areas() & RESERVED_AREAS):
         raise ValueError(
@@ -357,12 +466,11 @@ def _from_labels(labels: Iterable[str], config: PlanConfig, warnings: list[str])
     if NONE_LABEL in normalized and areas:
         warnings.append(f"{NONE_LABEL} is ignored because area labels are present")
     if areas:
-        return Plan(
-            "areas",
-            "PR labels select " + ", ".join(sorted(areas)),
-            areas,
-            tuple(warnings),
-        )
+        reason = "PR labels select " + ", ".join(sorted(areas))
+        if config.graph and (dependents := (config.graph.with_dependents(areas) & known) - areas):
+            reason += f" and their dependents {', '.join(sorted(dependents))}"
+            areas |= dependents
+        return Plan("areas", reason, areas, tuple(warnings))
     if NONE_LABEL in normalized:
         return Plan("none", f"PR has the {NONE_LABEL} label", warnings=tuple(warnings))
     return None
@@ -372,13 +480,31 @@ def _from_files(files: list[str], config: PlanConfig, warnings: list[str]) -> Pl
     if not files:
         return Plan("none", "no changed files (a sync merge)", warnings=tuple(warnings))
     known = {tier.name: frozenset(tier.areas(config.root)) for tier in config.tiers}
+    existing = frozenset().union(*known.values(), config.paths)
+    graph = config.graph
     areas: set[str] = set()
+    other_projects: set[str] = set()
     for path in files:
         if config.is_non_code(path):
             continue
         owners = [owned for tier in config.tiers if (owned := tier.area_of(config.root, path, known[tier.name]))]
-        if owned_paths := config.path_owners(path):
-            owners.append(owned_paths)
+        sources = set(config.path_owners(path))
+        if graph and (nodes := graph.owners(path)):
+            mine = {node for node in nodes if graph.concerns(node)}
+            if not mine and not owners and not sources:
+                other_projects.update(nodes)  # a module or app this project does not depend on: not its code
+                continue
+            if mine and not (owners or sources or graph.with_dependents(area_name(n) for n in mine) & existing):
+                return _full(
+                    config,
+                    f"{path} belongs to {', '.join(sorted(mine))}, which has no test area here (shared code, config or an unmapped test)",
+                    warnings,
+                )
+            sources.update(area_name(node) for node in mine)
+        if graph:
+            sources = set(graph.with_dependents(sources))  # a changed source also selects its dependents' areas
+        if sources:
+            owners.append(frozenset(sources))
         if not owners:
             return _full(
                 config,
@@ -387,12 +513,11 @@ def _from_files(files: list[str], config: PlanConfig, warnings: list[str]) -> Pl
             )
         areas.update(a for owned in owners for a in owned)
     if not areas:
-        return Plan(
-            "none",
-            f"all {len(files)} changed file(s) are non-code",
-            warnings=tuple(warnings),
-        )
-    areas &= frozenset().union(*known.values(), config.paths)  # a removed area has nothing left to run
+        what = "non-code"
+        if other_projects:
+            what += f" or code of other projects ({', '.join(sorted(other_projects))})"
+        return Plan("none", f"all {len(files)} changed file(s) are {what}", warnings=tuple(warnings))
+    areas &= existing  # a removed area has nothing left to run
     if not areas:
         return Plan(
             "none",

@@ -1098,6 +1098,13 @@ test_files = ["*.spec.ts"]      # Playwright: e2e/tests/<area>/*.spec.ts, run pe
 
 [tool.bdt.ci.plan.paths]        # non-test files an area owns: changing them infers that area instead of everything
 infra = ["infra/**"]            # built-in default when the repo has an infra/ folder; add e.g. frontend = ["frontend/**"]
+
+[tool.bdt.ci.plan.graph]        # optional: modules/apps that depend on each other (see "Dependent areas" below)
+file = "LAYERS.toml"            # an existing declaration: its table `nodes` holds one sub-table per node ...
+nodes = "units"
+edges = "declared"              # ... and the list `edges` of each names the nodes it depends on (default `depends_on`)
+owns = ["modules/{node}/**", "apps/{node}/**"]  # the files of node `route-planning`; its area is `route_planning`
+self = "bms"                    # the node this plan belongs to
 ```
 
 Labels on the PR: `test-<area>` (one per touched area, selects it in every tier), `test-shared` (just the area
@@ -1176,6 +1183,44 @@ A project in a sub-folder of a monorepo: run the plan and the test runner in tha
 is). Changed files are matched relative to it, so a file outside is a `../` path: own it with `paths`
 (`infra = ["../infra/**"]`) or ignore it with `non_code` (`["../other-app/**"]`). Any other outside file (a shared
 folder) selects everything.
+
+### Dependent areas (`[tool.bdt.ci.plan.graph]`)
+
+In a monorepo of modules and apps a change in a module must also test everything that depends on it. Declare the
+dependencies once and the plan derives the reverse ones. Either point at a declaration the repo already has (any TOML
+file whose table `nodes` has one sub-table per module/app with a list of the nodes it depends on, such as OneSales'
+`LAYERS.toml`), or write the edges inline:
+
+```toml
+[tool.bdt.ci.plan.graph.depends_on]     # inline, instead of or next to `file`
+offers = ["customers"]
+visits = ["offers", "route-planning"]
+```
+
+A node is the area of the same name with `_` for `-` (`route-planning` is the area `route_planning`, label
+`test-route-planning`); nodes without an area here (no tests in any tier, no `paths` entry) just pass the change on.
+
+- `owns`: templates of the files a node owns (`{node}` is its name, relative to the project folder like `paths`; a monorepo
+  project in a sub-folder writes `../../modules/{node}/**`). A changed file of a node selects its area **and the areas of
+  every node that depends on it, transitively**. The same goes for files matched by `paths`, and for a `test-<area>`
+  label (the label names the touched area). Test files owned by a tier area do not expand: editing a test only runs it.
+- `self`: the node this plan belongs to (`bms`, `template`). Its own files are the project's own and are planned as
+  without a graph (tests by their area, anything else everything: an app's backend runs the whole suite). A changed file
+  of a node that `self` does not depend on is another project's code and ignored (`none`, reported as "code of other
+  projects"), so a sibling app with its own pipeline needs no `non_code` entry and a module the app does not use needs
+  none either. A node `self` does depend on, but that has no area in this project (an app whose tests are not split per
+  module), runs everything, like any unowned file. Without `self` every node counts as part of the project.
+- Files owned by nobody (the shared core, `database/`, an unknown module) still run everything.
+
+```toml
+# OneSales onesales/pyproject.toml (reference app), onesales/LAYERS.toml declares every module and app as [units.<name>]
+[tool.bdt.ci.plan.graph]
+file = "LAYERS.toml"
+nodes = "units"
+edges = "declared"
+owns = ["modules/{node}/**", "apps/{node}/**"]
+self = "bms"
+```
 
 ## `bdt lint`
 
