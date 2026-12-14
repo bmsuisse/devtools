@@ -1496,7 +1496,9 @@ def _status(
         builds = _poll_or_exit(get_builds_for_pr, session, remote, source_branch, pr_number)
         if builds:
             pipeline_builds = latest_per_pipeline(builds)
-            if wait:
+            # A merged PR (its source branch is usually deleted, so no build counts as "current") gets no new builds:
+            # whatever ran last is the answer, waiting past it would hang until the timeout.
+            if wait and pr_status != "completed":
                 try:
                     source_head = target_tip(session, remote, source_branch)
                 except requests.RequestException:
