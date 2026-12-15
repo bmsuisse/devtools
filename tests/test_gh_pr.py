@@ -8,6 +8,7 @@ from bmsdna.devtools.gh_pr import (
     CLI_UPLOAD_TIMEOUT_SECS,
     add_attachments,
     add_files,
+    avg_build_time_hint,
     branch_tip,
     check_bucket,
     check_label,
@@ -1517,3 +1518,87 @@ def test_create_accepts_description_as_an_alias_of_body(monkeypatch) -> None:
 
     sent = gh.sent("POST", PULLS)[0]
     assert sent["body"] == "full text" and sent["title"] == "T"  # type: ignore[index]
+
+
+def _pending_check(run_id: int) -> dict:
+    return {
+        "__typename": "CheckRun",
+        "status": "IN_PROGRESS",
+        "conclusion": "",
+        "name": "build",
+        "workflowName": "CI",
+        "detailsUrl": f"https://github.com/o/r/actions/runs/{run_id}/job/1",
+    }
+
+
+def test_avg_build_time_hint_averages_the_workflow_of_a_pending_run() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+    gh.get.side_effect = [
+        {"workflow_id": 5},
+        {
+            "workflow_runs": [
+                {"name": "CI", "run_started_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:01:00Z"},
+                {"name": "CI", "run_started_at": "2026-12-13T10:00:00Z", "updated_at": "2026-12-13T10:03:00Z"},
+            ]
+        },
+    ]
+
+    hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(11)])
+
+    assert hint is not None and "CI: 2 min 00 s (average of 2" in hint
+    assert gh.get.call_count == 2
+
+
+def test_avg_build_time_hint_is_none_without_history_or_when_a_request_exits() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+    gh.get.side_effect = [{"workflow_id": 5}, {"workflow_runs": []}]
+    assert avg_build_time_hint(gh, [_pending_check(11)]) is None
+
+    gh.get.side_effect = SystemExit("GitHub GET failed")
+    assert avg_build_time_hint(gh, [_pending_check(11)]) is None
+
+
+def test_avg_build_time_hint_lists_every_pending_workflow() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+
+    def get(path: str, **kwargs: Any) -> dict:
+        if path.endswith("/runs/11"):
+            return {"workflow_id": 5}
+        if path.endswith("/runs/12"):
+            return {"workflow_id": 6}
+        name, end = ("CI", "10:01:00") if "/workflows/5/" in path else ("E2E", "10:04:00")
+        return {
+            "workflow_runs": [
+                {"name": name, "run_started_at": "2026-12-14T10:00:00Z", "updated_at": f"2026-12-14T{end}Z"}
+            ]
+        }
+
+    gh.get.side_effect = get
+
+    hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(12)])
+
+    assert hint is not None and "CI: 1 min 00 s" in hint and "E2E: 4 min 00 s" in hint
+
+
+def test_avg_build_time_hint_fetches_a_workflows_history_once() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+
+    def get(path: str, **kwargs: Any) -> dict:
+        if "/actions/runs/" in path:
+            return {"workflow_id": 5}
+        return {
+            "workflow_runs": [
+                {"name": "CI", "run_started_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:01:00Z"}
+            ]
+        }
+
+    gh.get.side_effect = get
+
+    hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(12)])
+
+    assert hint is not None and hint.count("CI:") == 1
+    assert [c.args[0] for c in gh.get.call_args_list].count("repos/o/r/actions/workflows/5/runs") == 1

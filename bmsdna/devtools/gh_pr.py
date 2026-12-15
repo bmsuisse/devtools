@@ -21,17 +21,22 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from bmsdna.devtools import build_warnings, pr_cancel, pr_issue_link
 from bmsdna.devtools.cli_tools import (
+    AVG_BUILD_DAYS,
+    AVG_BUILD_MAX_BUILDS,
     CLI_TIMEOUT_SECS,
     EXIT_NEEDS_APPROVAL,
     EXIT_WAIT_TIMEOUT,
     PollHeartbeat,
     WaitDeadline,
+    avg_build_hint_text,
+    avg_build_line,
     detect_agent_session,
     ensure_agent_session_note,
     exit_wait_timeout,
@@ -340,6 +345,50 @@ def check_runs(checks: list[dict], buckets: set[str]) -> list[tuple[int, str]]:
             seen.add(run_id)
             runs.append((run_id, pr_cancel.one_line(check_label(check))))
     return runs
+
+
+def average_run_secs(gh: GitHubClient, workflow_id: int) -> tuple[str, float, int] | None:
+    """(workflow name, average run time in seconds, number of runs) of the workflow's succeeded PR runs of the last
+    `AVG_BUILD_DAYS` days (at most the newest `AVG_BUILD_MAX_BUILDS`), or None when there are none.
+    Exits on a failed request, like every `GitHubClient` call."""
+    since = (datetime.now(UTC) - timedelta(days=AVG_BUILD_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data = gh.get(
+        f"{gh.repo_path}/actions/workflows/{workflow_id}/runs",
+        params={
+            "event": "pull_request",
+            "status": "success",
+            "created": f">={since}",
+            "per_page": AVG_BUILD_MAX_BUILDS,
+        },
+    )
+    runs = data.get("workflow_runs", [])[:AVG_BUILD_MAX_BUILDS]
+    durations = [
+        (datetime.fromisoformat(r["updated_at"]) - datetime.fromisoformat(r["run_started_at"])).total_seconds()
+        for r in runs
+        if r.get("run_started_at") and r.get("updated_at")
+    ]
+    if not durations:
+        return None
+    return runs[0].get("name", "?"), sum(durations) / len(durations), len(durations)
+
+
+def avg_build_time_hint(gh: GitHubClient, checks: list[dict]) -> str | None:
+    """Best-effort hint for a timed-out `--wait`: the average run time of each workflow that still has a pending run,
+    so the caller can pick a sensible `--timeout`. None when nothing is known."""
+    lines: list[str] = []
+    seen: set[int] = set()
+    for run_id, _ in check_runs(checks, {"pending"}):
+        try:
+            workflow_id = gh.get(f"{gh.repo_path}/actions/runs/{run_id}")["workflow_id"]
+            if workflow_id in seen:
+                continue
+            seen.add(workflow_id)
+            average = average_run_secs(gh, workflow_id)
+        except SystemExit, KeyError, ValueError:  # `GitHubClient` exits on a failed request; the hint must not
+            continue
+        if average:
+            lines.append(avg_build_line(*average))
+    return avg_build_hint_text(lines)
 
 
 def failed_run_ids(checks: list[dict]) -> list[int]:
@@ -694,6 +743,7 @@ def _status(gh: GitHubClient, wait: bool, pr_id: int | None, timeout: float, dea
                     lambda checks=checks: [print_check(c) for c in checks],
                     deadline,
                     status_rerun_cmd(pr_number, timeout),
+                    lambda checks=checks: avg_build_time_hint(gh, checks),
                 )
             deadline.sleep(30)
             continue
