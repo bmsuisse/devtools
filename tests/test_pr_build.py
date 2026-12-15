@@ -609,3 +609,16 @@ def test_avg_build_time_hint_is_none_without_history_or_on_request_failure():
 
     session.get.side_effect = requests.ConnectionError("down")
     assert avg_build_time_hint(session, REMOTE, builds) is None
+
+
+def test_avg_build_time_hint_lists_every_pending_pipeline():
+    session = MagicMock()
+    session.get.side_effect = [_builds_response(60), _builds_response(120)]
+    builds = [
+        {"id": 3, "status": "inProgress", "definition": {"id": 7, "name": "CI"}},
+        {"id": 2, "status": "notStarted", "definition": {"id": 9, "name": "E2E"}},
+    ]
+
+    hint = avg_build_time_hint(session, REMOTE, builds)
+
+    assert hint is not None and "CI: 1 min 00 s" in hint and "E2E: 2 min 00 s" in hint

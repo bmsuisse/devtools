@@ -1558,3 +1558,26 @@ def test_avg_build_time_hint_is_none_without_history_or_when_a_request_exits() -
 
     gh.get.side_effect = SystemExit("GitHub GET failed")
     assert avg_build_time_hint(gh, [_pending_check(11)]) is None
+
+
+def test_avg_build_time_hint_lists_every_pending_workflow() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+
+    def get(path: str, **kwargs: Any) -> dict:
+        if path.endswith("/runs/11"):
+            return {"workflow_id": 5}
+        if path.endswith("/runs/12"):
+            return {"workflow_id": 6}
+        name, end = ("CI", "10:01:00") if "/workflows/5/" in path else ("E2E", "10:04:00")
+        return {
+            "workflow_runs": [
+                {"name": name, "run_started_at": "2026-12-14T10:00:00Z", "updated_at": f"2026-12-14T{end}Z"}
+            ]
+        }
+
+    gh.get.side_effect = get
+
+    hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(12)])
+
+    assert hint is not None and "CI: 1 min 00 s" in hint and "E2E: 4 min 00 s" in hint
