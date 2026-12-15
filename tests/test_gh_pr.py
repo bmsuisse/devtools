@@ -8,6 +8,7 @@ from bmsdna.devtools.gh_pr import (
     CLI_UPLOAD_TIMEOUT_SECS,
     add_attachments,
     add_files,
+    avg_build_time_hint,
     branch_tip,
     check_bucket,
     check_label,
@@ -1517,3 +1518,43 @@ def test_create_accepts_description_as_an_alias_of_body(monkeypatch) -> None:
 
     sent = gh.sent("POST", PULLS)[0]
     assert sent["body"] == "full text" and sent["title"] == "T"  # type: ignore[index]
+
+
+def _pending_check(run_id: int) -> dict:
+    return {
+        "__typename": "CheckRun",
+        "status": "IN_PROGRESS",
+        "conclusion": "",
+        "name": "build",
+        "workflowName": "CI",
+        "detailsUrl": f"https://github.com/o/r/actions/runs/{run_id}/job/1",
+    }
+
+
+def test_avg_build_time_hint_averages_the_workflow_of_a_pending_run() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+    gh.get.side_effect = [
+        {"workflow_id": 5},
+        {
+            "workflow_runs": [
+                {"name": "CI", "run_started_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:01:00Z"},
+                {"name": "CI", "run_started_at": "2026-12-13T10:00:00Z", "updated_at": "2026-12-13T10:03:00Z"},
+            ]
+        },
+    ]
+
+    hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(11)])
+
+    assert hint is not None and "CI: 2 min 00 s (average of 2" in hint
+    assert gh.get.call_count == 2
+
+
+def test_avg_build_time_hint_is_none_without_history_or_when_a_request_exits() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+    gh.get.side_effect = [{"workflow_id": 5}, {"workflow_runs": []}]
+    assert avg_build_time_hint(gh, [_pending_check(11)]) is None
+
+    gh.get.side_effect = SystemExit("GitHub GET failed")
+    assert avg_build_time_hint(gh, [_pending_check(11)]) is None

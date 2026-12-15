@@ -16,11 +16,15 @@ import requests
 from bmsdna.devtools import build_warnings, pr_cancel, pr_drift
 from bmsdna.devtools.ado_auth import AdoAuthError, ado_session
 from bmsdna.devtools.cli_tools import (
+    AVG_BUILD_DAYS,
+    AVG_BUILD_MAX_BUILDS,
     EXIT_NEEDS_APPROVAL,
     EXIT_WAIT_TIMEOUT,
     HTTP_TIMEOUT_SECS,
     PollHeartbeat,
     WaitDeadline,
+    avg_build_hint_text,
+    avg_build_line,
     detect_agent_session,
     ensure_agent_session_note,
     exit_wait_timeout,
@@ -906,15 +910,6 @@ def get_builds_for_branch(session: requests.Session, remote: AdoRemote, branch: 
     return builds
 
 
-AVG_BUILD_DAYS = 7
-AVG_BUILD_MAX_BUILDS = 20
-
-
-def _duration_text(secs: float) -> str:
-    minutes, seconds = divmod(round(secs), 60)
-    return f"{minutes} min {seconds:02d} s" if minutes else f"{seconds} s"
-
-
 def average_build_secs(session: requests.Session, remote: AdoRemote, definition_id: int) -> tuple[float, int] | None:
     """(average run time in seconds, number of builds) of the pipeline's succeeded PR builds of the last
     `AVG_BUILD_DAYS` days (at most the newest `AVG_BUILD_MAX_BUILDS`), or None when there are none. Raises on request failure."""
@@ -956,11 +951,8 @@ def avg_build_time_hint(session: requests.Session, remote: AdoRemote, builds: li
         except requests.RequestException, ValueError:
             continue
         if average:
-            lines.append(
-                f"{definition.get('name', '?')}: {_duration_text(average[0])} "
-                f"(average of {average[1]} succeeded PR build(s), last {AVG_BUILD_DAYS} days)"
-            )
-    return "Typical build time -- " + "; ".join(lines) if lines else None
+            lines.append(avg_build_line(definition.get("name", "?"), *average))
+    return avg_build_hint_text(lines)
 
 
 def deploy_build_hint(session: requests.Session, remote: AdoRemote, target_branch: str | None) -> str | None:
