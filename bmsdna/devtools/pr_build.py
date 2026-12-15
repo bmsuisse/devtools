@@ -907,6 +907,7 @@ def get_builds_for_branch(session: requests.Session, remote: AdoRemote, branch: 
 
 
 AVG_BUILD_DAYS = 7
+AVG_BUILD_MAX_BUILDS = 20
 
 
 def _duration_text(secs: float) -> str:
@@ -916,7 +917,7 @@ def _duration_text(secs: float) -> str:
 
 def average_build_secs(session: requests.Session, remote: AdoRemote, definition_id: int) -> tuple[float, int] | None:
     """(average run time in seconds, number of builds) of the pipeline's succeeded PR builds of the last
-    `AVG_BUILD_DAYS` days, or None when there are none. Raises on request failure."""
+    `AVG_BUILD_DAYS` days (at most the newest `AVG_BUILD_MAX_BUILDS`), or None when there are none. Raises on request failure."""
     min_time = (datetime.now(UTC) - timedelta(days=AVG_BUILD_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     r = session.get(
         f"{_base_url(remote)}/_apis/build/builds",
@@ -926,7 +927,7 @@ def average_build_secs(session: requests.Session, remote: AdoRemote, definition_
             "statusFilter": "completed",
             "resultFilter": "succeeded",
             "minTime": min_time,
-            "$top": 100,
+            "$top": AVG_BUILD_MAX_BUILDS,
             "api-version": "7.1",
         },
         timeout=HTTP_TIMEOUT_SECS,
