@@ -8,6 +8,7 @@ from bmsdna.devtools.gitrepo import AdoRemote
 from bmsdna.devtools.pr_build import (
     _poll_or_exit,
     approval_stage_name,
+    avg_build_time_hint,
     build_is_current,
     build_web_url,
     draft_notice,
@@ -22,6 +23,7 @@ from bmsdna.devtools.pr_build import (
     run,
 )
 
+REMOTE = AdoRemote("myorg", "MyProj", "myrepo")
 REPO_ID = "0cd3a822-389e-416e-a4fa-b73f988c2930"
 
 # Shape captured from a real `.../_apis/policy/configurations` response.
@@ -571,3 +573,39 @@ def test_run_wait_on_a_merged_pr_without_builds_does_not_wait(monkeypatch, capsy
     out = capsys.readouterr().out
     assert "No builds found" in out
     assert "is merged" in out
+
+
+def _builds_response(*durations_secs: int) -> MagicMock:
+    response = MagicMock()
+    response.json.return_value = {
+        "value": [
+            {"startTime": "2026-12-14T10:00:00Z", "finishTime": f"2026-12-14T10:{s // 60:02d}:{s % 60:02d}Z"}
+            for s in durations_secs
+        ]
+    }
+    return response
+
+
+def test_avg_build_time_hint_averages_pending_pipelines_only():
+    session = MagicMock()
+    session.get.return_value = _builds_response(60, 180)
+    builds = [
+        {"id": 2, "status": "inProgress", "definition": {"id": 7, "name": "CI"}},
+        {"id": 1, "status": "completed", "definition": {"id": 8, "name": "Lint"}},
+    ]
+
+    hint = avg_build_time_hint(session, REMOTE, builds)
+
+    assert hint is not None and "CI: 2 min 00 s (average of 2" in hint
+    assert "Lint" not in hint
+    assert session.get.call_count == 1
+
+
+def test_avg_build_time_hint_is_none_without_history_or_on_request_failure():
+    session = MagicMock()
+    session.get.return_value = _builds_response()
+    builds = [{"id": 2, "status": "inProgress", "definition": {"id": 7, "name": "CI"}}]
+    assert avg_build_time_hint(session, REMOTE, builds) is None
+
+    session.get.side_effect = requests.ConnectionError("down")
+    assert avg_build_time_hint(session, REMOTE, builds) is None

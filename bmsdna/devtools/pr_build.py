@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NoReturn
 from urllib.parse import quote
@@ -905,6 +906,62 @@ def get_builds_for_branch(session: requests.Session, remote: AdoRemote, branch: 
     return builds
 
 
+AVG_BUILD_DAYS = 7
+
+
+def _duration_text(secs: float) -> str:
+    minutes, seconds = divmod(round(secs), 60)
+    return f"{minutes} min {seconds:02d} s" if minutes else f"{seconds} s"
+
+
+def average_build_secs(session: requests.Session, remote: AdoRemote, definition_id: int) -> tuple[float, int] | None:
+    """(average run time in seconds, number of builds) of the pipeline's succeeded PR builds of the last
+    `AVG_BUILD_DAYS` days, or None when there are none. Raises on request failure."""
+    min_time = (datetime.now(UTC) - timedelta(days=AVG_BUILD_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    r = session.get(
+        f"{_base_url(remote)}/_apis/build/builds",
+        params={
+            "definitions": definition_id,
+            "reasonFilter": "pullRequest",
+            "statusFilter": "completed",
+            "resultFilter": "succeeded",
+            "minTime": min_time,
+            "$top": 100,
+            "api-version": "7.1",
+        },
+        timeout=HTTP_TIMEOUT_SECS,
+    )
+    r.raise_for_status()
+    durations = [
+        (datetime.fromisoformat(b["finishTime"]) - datetime.fromisoformat(b["startTime"])).total_seconds()
+        for b in r.json().get("value", [])
+        if b.get("startTime") and b.get("finishTime")
+    ]
+    return (sum(durations) / len(durations), len(durations)) if durations else None
+
+
+def avg_build_time_hint(session: requests.Session, remote: AdoRemote, builds: list) -> str | None:
+    """Best-effort hint for a timed-out `--wait`: the average run time of each still-pending pipeline over the last
+    `AVG_BUILD_DAYS` days, so the caller can pick a sensible `--timeout`. None when nothing is pending or nothing is known."""
+    lines = []
+    for b in builds:
+        if b.get("status") == "completed":
+            continue
+        definition = b.get("definition", {})
+        if definition.get("id") is None:
+            continue
+        try:
+            average = average_build_secs(session, remote, definition["id"])
+        except requests.RequestException, ValueError:
+            continue
+        if average:
+            lines.append(
+                f"{definition.get('name', '?')}: {_duration_text(average[0])} "
+                f"(average of {average[1]} succeeded PR build(s), last {AVG_BUILD_DAYS} days)"
+            )
+    return "Typical build time -- " + "; ".join(lines) if lines else None
+
+
 def deploy_build_hint(session: requests.Session, remote: AdoRemote, target_branch: str | None) -> str | None:
     """Best-effort: None unless a build has already been triggered directly on `target_branch`
     (as opposed to this PR's own merge/source refs) -- e.g. a post-merge pipeline that deploys.
@@ -1464,6 +1521,7 @@ def _status(
             lambda: [print_build(session, remote, b) for b in builds],
             deadline,
             status_rerun_cmd(pr_number, timeout),
+            lambda: avg_build_time_hint(session, remote, builds),
         )
 
     while True:

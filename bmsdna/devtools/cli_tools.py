@@ -191,13 +191,20 @@ def status_rerun_cmd(pr_id: int | None, timeout_secs: float) -> str:
 
 
 def exit_wait_timeout(
-    msg: str, print_details: Callable[[], object], deadline: WaitDeadline, rerun_cmd: str
+    msg: str,
+    print_details: Callable[[], object],
+    deadline: WaitDeadline,
+    rerun_cmd: str,
+    hint: Callable[[], str | None] | None = None,
 ) -> NoReturn:
     """Report where a `--wait` loop stands when its `deadline` ran out (status line, per-item details), then
-    exit `EXIT_WAIT_TIMEOUT`. The last line tells the caller what to run to keep waiting."""
+    exit `EXIT_WAIT_TIMEOUT`. `hint` (best effort, may return None) is printed after the details. The last line
+    tells the caller what to run to keep waiting."""
     print(msg)
     print("\nDetails:")
     print_details()
+    if hint and (hint_text := hint()):
+        print(f"\n{hint_text}")
     if deadline.stopped_by_signal:
         print(f"\nTerminated while still running. Re-run `{rerun_cmd}` to keep waiting.")
     else:
