@@ -347,12 +347,11 @@ def check_runs(checks: list[dict], buckets: set[str]) -> list[tuple[int, str]]:
     return runs
 
 
-def average_run_secs(gh: GitHubClient, run_id: int) -> tuple[str, float, int] | None:
-    """(workflow name, average run time in seconds, number of runs) of the succeeded PR runs of `run_id`'s workflow of
-    the last `AVG_BUILD_DAYS` days (at most the newest `AVG_BUILD_MAX_BUILDS`), or None when there are none.
+def average_run_secs(gh: GitHubClient, workflow_id: int) -> tuple[str, float, int] | None:
+    """(workflow name, average run time in seconds, number of runs) of the workflow's succeeded PR runs of the last
+    `AVG_BUILD_DAYS` days (at most the newest `AVG_BUILD_MAX_BUILDS`), or None when there are none.
     Exits on a failed request, like every `GitHubClient` call."""
-    workflow_id = gh.get(f"{gh.repo_path}/actions/runs/{run_id}")["workflow_id"]
-    since = (datetime.now(UTC) - timedelta(days=AVG_BUILD_DAYS)).strftime("%Y-%m-%d")
+    since = (datetime.now(UTC) - timedelta(days=AVG_BUILD_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     data = gh.get(
         f"{gh.repo_path}/actions/workflows/{workflow_id}/runs",
         params={
@@ -377,14 +376,17 @@ def avg_build_time_hint(gh: GitHubClient, checks: list[dict]) -> str | None:
     """Best-effort hint for a timed-out `--wait`: the average run time of each workflow that still has a pending run,
     so the caller can pick a sensible `--timeout`. None when nothing is known."""
     lines: list[str] = []
-    seen: set[str] = set()
+    seen: set[int] = set()
     for run_id, _ in check_runs(checks, {"pending"}):
         try:
-            average = average_run_secs(gh, run_id)
+            workflow_id = gh.get(f"{gh.repo_path}/actions/runs/{run_id}")["workflow_id"]
+            if workflow_id in seen:
+                continue
+            seen.add(workflow_id)
+            average = average_run_secs(gh, workflow_id)
         except SystemExit, KeyError, ValueError:  # `GitHubClient` exits on a failed request; the hint must not
             continue
-        if average and average[0] not in seen:
-            seen.add(average[0])
+        if average:
             lines.append(avg_build_line(*average))
     return avg_build_hint_text(lines)
 

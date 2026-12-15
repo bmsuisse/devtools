@@ -1581,3 +1581,24 @@ def test_avg_build_time_hint_lists_every_pending_workflow() -> None:
     hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(12)])
 
     assert hint is not None and "CI: 1 min 00 s" in hint and "E2E: 4 min 00 s" in hint
+
+
+def test_avg_build_time_hint_fetches_a_workflows_history_once() -> None:
+    gh = MagicMock()
+    gh.repo_path = "repos/o/r"
+
+    def get(path: str, **kwargs: Any) -> dict:
+        if "/actions/runs/" in path:
+            return {"workflow_id": 5}
+        return {
+            "workflow_runs": [
+                {"name": "CI", "run_started_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:01:00Z"}
+            ]
+        }
+
+    gh.get.side_effect = get
+
+    hint = avg_build_time_hint(gh, [_pending_check(11), _pending_check(12)])
+
+    assert hint is not None and hint.count("CI:") == 1
+    assert [c.args[0] for c in gh.get.call_args_list].count("repos/o/r/actions/workflows/5/runs") == 1
