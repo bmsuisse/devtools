@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from typer.testing import CliRunner
 
 from bmsdna.devtools import pr_build, pr_cancel, pr_info
@@ -908,3 +909,46 @@ def test_wait_without_a_build_policy_gives_up_instead_of_polling_and_info_says_n
 
     monkeypatch.setattr("bmsdna.devtools.pr_info.pr_build.get_builds_for_pr", lambda *a: [])
     assert pr_info.ado_info(MagicMock(), PR_INTO_MAIN, REMOTE).build == pr_info.BUILD_NONE
+
+
+_FAILED_BEFORE_CANCEL = [
+    {"id": "t1", "type": "Task", "name": "pytest", "result": "failed", "log": {"url": "https://ado/logs/1"}},
+    {"id": "t2", "type": "Task", "name": "lint", "result": "canceled", "log": {"url": "https://ado/logs/2"}},
+]
+
+
+def _print_cancelled_build(monkeypatch, capsys, records: list | Exception) -> str:
+    def timeline(*a: object) -> list:
+        if isinstance(records, Exception):
+            raise records
+        return records
+
+    monkeypatch.setattr(pr_build, "get_timeline_records", timeline)
+    monkeypatch.setattr(pr_build, "warning_count_or_none", lambda *a: None)
+    session = MagicMock()
+    session.get.return_value.text = "boom: assertion failed"
+    build = {
+        "id": 7,
+        "status": "completed",
+        "result": "canceled",
+        "definition": {"name": "ci"},
+        "sourceVersion": "abcdef123",
+    }
+    pr_build.print_build(session, AdoRemote("o", "p", "r"), build)
+    return capsys.readouterr().out
+
+
+def test_cancelled_build_still_reports_the_steps_that_failed_before_the_cancel(monkeypatch, capsys) -> None:
+    out = _print_cancelled_build(monkeypatch, capsys, _FAILED_BEFORE_CANCEL)
+    assert "[FAILED] pytest" in out and "boom: assertion failed" in out
+    assert "lint" not in out
+
+
+def test_cancelled_build_without_failed_steps_stays_quiet(monkeypatch, capsys) -> None:
+    out = _print_cancelled_build(monkeypatch, capsys, [_FAILED_BEFORE_CANCEL[1]])
+    assert "no failed steps" not in out and "FAILED" not in out.replace("CANCELED", "")
+
+
+def test_cancelled_build_survives_an_unreadable_timeline(monkeypatch, capsys) -> None:
+    out = _print_cancelled_build(monkeypatch, capsys, requests.ConnectionError())
+    assert "CANCELED" in out and "no failed steps" not in out
