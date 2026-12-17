@@ -753,15 +753,16 @@ def _status(gh: GitHubClient, wait: bool, pr_id: int | None, timeout: float, dea
         for c in checks:
             print_check(c)
         print_warning_counts(gh, checks)
+        print_failed_runs(gh, checks)
 
         cancelled = cancellation(gh, pr["number"], checks) if "cancel" in buckets else None
         if cancelled is not None:
             print(f"\n{pr_cancel.cancelled_notice(cancelled)}")
         if "fail" in buckets:
-            print(f"\n{retry_hint()}")
+            print(f"\n{retry_hint()}\n{pr_cancel.LOGS_HINT}")
             sys.exit(1)
         if cancelled is not None:
-            print(f"\n{pr_cancel.REQUEUE_HINT}")
+            print(f"\n{pr_cancel.REQUEUE_HINT}\n{pr_cancel.LOGS_HINT}")
             sys.exit(1)
         # Only worth suggesting `pr watch-deploy` once this PR's own checks are actually
         # settled (not still pending, and not sitting on an unresolved approval prompt,
@@ -777,13 +778,25 @@ def _status(gh: GitHubClient, wait: bool, pr_id: int | None, timeout: float, dea
 _FAILED_LOG_TAIL_LINES = 200
 
 
-def print_failed_step_logs(gh: GitHubClient, run_id: int) -> None:
+def print_failed_runs(gh: GitHubClient, checks: list[dict]) -> None:
+    """The failed steps of every run behind a failed check, as `bdt pr status` shows them on Azure DevOps. A run
+    cancelled after one of its jobs had failed shows those too, and says nothing when it has none."""
+    failed = check_runs(checks, {"fail"})
+    failed_ids = {run_id for run_id, _ in failed}
+    for run_id, _ in failed:
+        print_failed_step_logs(gh, run_id)
+    for run_id, _ in check_runs(checks, {"cancel"}):
+        if run_id not in failed_ids:
+            print_failed_step_logs(gh, run_id, quiet=True)
+
+
+def print_failed_step_logs(gh: GitHubClient, run_id: int, *, quiet: bool = False) -> None:
     """Best-effort: the failed steps of `run_id`'s failed jobs, with the tail of each job's log.
 
     The jobs API lists which steps failed; a job's log (`actions/jobs/{id}/logs`, a redirect to
     plain text) is one blob for the whole job, so only its last `_FAILED_LOG_TAIL_LINES` lines
     -- where the failing step's output ends up -- are shown. Any failure fetching just means
-    "nothing to show".
+    "nothing to show", which `quiet` (a cancelled run usually has no failed job) does not even say.
     """
     chunks: list[str] = []
     try:
@@ -800,7 +813,8 @@ def print_failed_step_logs(gh: GitHubClient, run_id: int) -> None:
     except SystemExit:
         pass
     if not chunks:
-        print("  (no failed steps with logs)")
+        if not quiet:
+            print("  (no failed steps with logs)")
         return
     print(f"\n--- Failed steps (run {run_id}) ---")
     print("\n\n".join(chunks))

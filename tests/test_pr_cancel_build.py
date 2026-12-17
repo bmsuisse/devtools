@@ -12,7 +12,7 @@ from bmsdna.devtools import pr_build, pr_cancel, pr_info
 from bmsdna.devtools.cli import app
 from bmsdna.devtools.cli_tools import AgentSession
 from bmsdna.devtools.gitrepo import AdoRemote, GitHubRemote
-from tests.test_gh_pr import COMPLETED_SUCCESS_CHECK_RUN, FAILED_CHECK_RUN, FakeGH
+from tests.test_gh_pr import COMPLETED_SUCCESS_CHECK_RUN, FAILED_CHECK_RUN, FakeGH, FakeResponse
 
 REMOTE = AdoRemote(org="myorg", project="MyProj", repo="myrepo")
 PR = {"pullRequestId": 42, "title": "feat", "sourceRefName": "refs/heads/feature-x"}
@@ -835,6 +835,7 @@ def test_github_wait_with_a_cancelled_run_reports_and_exits_1(monkeypatch, capsy
         },
     )
     monkeypatch.setattr("bmsdna.devtools.gh_pr.deploy_run_hint", lambda *a: None)
+    monkeypatch.setattr("bmsdna.devtools.gh_pr.print_failed_runs", lambda *a: None)
     gh = GH(
         {
             ("GET", COMMENTS): [{"body": pr_cancel.comment_body("deploy raced", [("CI", 8, "u")])}],
@@ -845,7 +846,9 @@ def test_github_wait_with_a_cancelled_run_reports_and_exits_1(monkeypatch, capsy
     with pytest.raises(SystemExit) as exc_info:
         gh_pr.run(gh, True, pr_id=9)  # type: ignore[arg-type]
 
-    assert exc_info.value.code == 1 and "Build cancelled: deploy raced" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert exc_info.value.code == 1 and "Build cancelled: deploy raced" in out
+    assert pr_cancel.LOGS_HINT in out
 
 
 # -- CLI --------------------------------------------------------------------------
@@ -968,3 +971,34 @@ def test_cancelled_build_survives_an_unreadable_step_log(monkeypatch, capsys) ->
     }
     pr_build.print_build(session, AdoRemote("o", "p", "r"), build)
     assert "CANCELED" in capsys.readouterr().out
+
+
+def _job_routes(run_id: int, conclusion: str) -> dict:
+    jobs = [
+        {"id": 2, "name": "build", "conclusion": conclusion, "steps": [{"name": "Run tests", "conclusion": conclusion}]}
+    ]
+    return {
+        ("GET", f"repos/owner/repo/actions/runs/{run_id}/jobs"): {"jobs": jobs},
+        ("GET", "repos/owner/repo/actions/jobs/2/logs"): FakeResponse("boom\n"),
+    }
+
+
+def test_github_status_prints_the_failed_steps_of_a_failed_run(capsys) -> None:
+    from bmsdna.devtools import gh_pr
+
+    gh_pr.print_failed_runs(GH(_job_routes(34882319228, "failure")), [FAILED_CHECK_RUN])  # type: ignore[arg-type]
+    assert "build -- failed step(s): Run tests" in capsys.readouterr().out
+
+
+def test_github_status_prints_steps_that_failed_before_the_run_was_cancelled(capsys) -> None:
+    from bmsdna.devtools import gh_pr
+
+    gh_pr.print_failed_runs(GH(_job_routes(8, "failure")), [CANCELLED_CHECK])  # type: ignore[arg-type]
+    assert "build -- failed step(s): Run tests" in capsys.readouterr().out
+
+
+def test_github_status_says_nothing_for_a_cancelled_run_without_failed_jobs(capsys) -> None:
+    from bmsdna.devtools import gh_pr
+
+    gh_pr.print_failed_runs(GH(_job_routes(8, "cancelled")), [CANCELLED_CHECK])  # type: ignore[arg-type]
+    assert capsys.readouterr().out == ""

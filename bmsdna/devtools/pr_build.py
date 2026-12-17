@@ -1453,7 +1453,7 @@ def exit_if_blocked_on_approval(
         for b in pipeline_builds:
             print_build(session, remote, b)
         if show_retry_hint:
-            print(f"\n{retry_hint()}")
+            print(f"\n{retry_hint()}\n{pr_cancel.LOGS_HINT}")
         sys.exit(1)
     print(f"\nApprove (or authorize) at the link(s) above, then re-run `{rerun_cmd}`.")
     sys.exit(EXIT_NEEDS_APPROVAL)
@@ -1609,10 +1609,10 @@ def _status(
                 if cancelled:
                     print(f"\n{pr_cancel.cancelled_notice(cancellation(session, remote, pr_number, pipeline_builds))}")
                 if any(b.get("result") == "failed" for b in pipeline_builds):
-                    print(f"\n{retry_hint()}")
+                    print(f"\n{retry_hint()}\n{pr_cancel.LOGS_HINT}")
                     sys.exit(1)
                 if cancelled:
-                    print(f"\n{pr_cancel.REQUEUE_HINT}")
+                    print(f"\n{pr_cancel.REQUEUE_HINT}\n{pr_cancel.LOGS_HINT}")
                     sys.exit(1)
                 # Only worth suggesting `pr watch-deploy` once this PR's own pipeline(s) have
                 # actually finished (not just because the caller ran without --wait) --
