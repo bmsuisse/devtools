@@ -125,6 +125,7 @@ def latest_abandonment(comments_oldest_first: Iterable[str]) -> Reason | None:
 
 
 REQUEUE_HINT = "Run `bdt pr requeue-build` to queue it again."
+LOGS_HINT = "Run `bdt pr logs` to see the logs of the failed steps (`--list` lists every step)."
 
 
 def _notice(head: str, reason: Reason, by: str) -> str:

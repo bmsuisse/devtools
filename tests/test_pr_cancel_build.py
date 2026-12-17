@@ -5,13 +5,14 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from typer.testing import CliRunner
 
 from bmsdna.devtools import pr_build, pr_cancel, pr_info
 from bmsdna.devtools.cli import app
 from bmsdna.devtools.cli_tools import AgentSession
 from bmsdna.devtools.gitrepo import AdoRemote, GitHubRemote
-from tests.test_gh_pr import COMPLETED_SUCCESS_CHECK_RUN, FAILED_CHECK_RUN, FakeGH
+from tests.test_gh_pr import COMPLETED_SUCCESS_CHECK_RUN, FAILED_CHECK_RUN, FakeGH, FakeResponse
 
 REMOTE = AdoRemote(org="myorg", project="MyProj", repo="myrepo")
 PR = {"pullRequestId": 42, "title": "feat", "sourceRefName": "refs/heads/feature-x"}
@@ -834,6 +835,7 @@ def test_github_wait_with_a_cancelled_run_reports_and_exits_1(monkeypatch, capsy
         },
     )
     monkeypatch.setattr("bmsdna.devtools.gh_pr.deploy_run_hint", lambda *a: None)
+    monkeypatch.setattr("bmsdna.devtools.gh_pr.print_failed_runs", lambda *a: None)
     gh = GH(
         {
             ("GET", COMMENTS): [{"body": pr_cancel.comment_body("deploy raced", [("CI", 8, "u")])}],
@@ -844,7 +846,9 @@ def test_github_wait_with_a_cancelled_run_reports_and_exits_1(monkeypatch, capsy
     with pytest.raises(SystemExit) as exc_info:
         gh_pr.run(gh, True, pr_id=9)  # type: ignore[arg-type]
 
-    assert exc_info.value.code == 1 and "Build cancelled: deploy raced" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert exc_info.value.code == 1 and "Build cancelled: deploy raced" in out
+    assert pr_cancel.LOGS_HINT in out
 
 
 # -- CLI --------------------------------------------------------------------------
@@ -908,3 +912,93 @@ def test_wait_without_a_build_policy_gives_up_instead_of_polling_and_info_says_n
 
     monkeypatch.setattr("bmsdna.devtools.pr_info.pr_build.get_builds_for_pr", lambda *a: [])
     assert pr_info.ado_info(MagicMock(), PR_INTO_MAIN, REMOTE).build == pr_info.BUILD_NONE
+
+
+_FAILED_BEFORE_CANCEL = [
+    {"id": "t1", "type": "Task", "name": "pytest", "result": "failed", "log": {"url": "https://ado/logs/1"}},
+    {"id": "t2", "type": "Task", "name": "lint", "result": "canceled", "log": {"url": "https://ado/logs/2"}},
+]
+
+
+def _print_cancelled_build(monkeypatch, capsys, records: list | Exception) -> str:
+    def timeline(*a: object) -> list:
+        if isinstance(records, Exception):
+            raise records
+        return records
+
+    monkeypatch.setattr(pr_build, "get_timeline_records", timeline)
+    monkeypatch.setattr(pr_build, "warning_count_or_none", lambda *a: None)
+    session = MagicMock()
+    session.get.return_value.text = "boom: assertion failed"
+    build = {
+        "id": 7,
+        "status": "completed",
+        "result": "canceled",
+        "definition": {"name": "ci"},
+        "sourceVersion": "abcdef123",
+    }
+    pr_build.print_build(session, AdoRemote("o", "p", "r"), build)
+    return capsys.readouterr().out
+
+
+def test_cancelled_build_still_reports_the_steps_that_failed_before_the_cancel(monkeypatch, capsys) -> None:
+    out = _print_cancelled_build(monkeypatch, capsys, _FAILED_BEFORE_CANCEL)
+    assert "[FAILED] pytest" in out and "boom: assertion failed" in out
+    assert "lint" not in out
+
+
+def test_cancelled_build_without_failed_steps_stays_quiet(monkeypatch, capsys) -> None:
+    out = _print_cancelled_build(monkeypatch, capsys, [_FAILED_BEFORE_CANCEL[1]])
+    assert "no failed steps" not in out and "FAILED" not in out.replace("CANCELED", "")
+
+
+def test_cancelled_build_survives_an_unreadable_timeline(monkeypatch, capsys) -> None:
+    out = _print_cancelled_build(monkeypatch, capsys, requests.ConnectionError())
+    assert "CANCELED" in out and "no failed steps" not in out
+
+
+def test_cancelled_build_survives_an_unreadable_step_log(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(pr_build, "get_timeline_records", lambda *a: _FAILED_BEFORE_CANCEL)
+    monkeypatch.setattr(pr_build, "warning_count_or_none", lambda *a: None)
+    session = MagicMock()
+    session.get.side_effect = requests.ConnectionError
+    build = {
+        "id": 7,
+        "status": "completed",
+        "result": "canceled",
+        "definition": {"name": "ci"},
+        "sourceVersion": "abcdef123",
+    }
+    pr_build.print_build(session, AdoRemote("o", "p", "r"), build)
+    assert "CANCELED" in capsys.readouterr().out
+
+
+def _job_routes(run_id: int, conclusion: str) -> dict:
+    jobs = [
+        {"id": 2, "name": "build", "conclusion": conclusion, "steps": [{"name": "Run tests", "conclusion": conclusion}]}
+    ]
+    return {
+        ("GET", f"repos/owner/repo/actions/runs/{run_id}/jobs"): {"jobs": jobs},
+        ("GET", "repos/owner/repo/actions/jobs/2/logs"): FakeResponse("boom\n"),
+    }
+
+
+def test_github_status_prints_the_failed_steps_of_a_failed_run(capsys) -> None:
+    from bmsdna.devtools import gh_pr
+
+    gh_pr.print_failed_runs(GH(_job_routes(34882319228, "failure")), [FAILED_CHECK_RUN])  # type: ignore[arg-type]
+    assert "build -- failed step(s): Run tests" in capsys.readouterr().out
+
+
+def test_github_status_prints_steps_that_failed_before_the_run_was_cancelled(capsys) -> None:
+    from bmsdna.devtools import gh_pr
+
+    gh_pr.print_failed_runs(GH(_job_routes(8, "failure")), [CANCELLED_CHECK])  # type: ignore[arg-type]
+    assert "build -- failed step(s): Run tests" in capsys.readouterr().out
+
+
+def test_github_status_says_nothing_for_a_cancelled_run_without_failed_jobs(capsys) -> None:
+    from bmsdna.devtools import gh_pr
+
+    gh_pr.print_failed_runs(GH(_job_routes(8, "cancelled")), [CANCELLED_CHECK])  # type: ignore[arg-type]
+    assert capsys.readouterr().out == ""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import sys
 import time
@@ -1090,11 +1091,13 @@ def find_pending_approvals(session: requests.Session, remote: AdoRemote, builds:
     return result
 
 
-def get_failed_step_logs(session: requests.Session, build_id: int, records: list) -> None:
+def get_failed_step_logs(session: requests.Session, build_id: int, records: list, *, quiet: bool = False) -> None:
+    """Print the log of every failed step; `quiet` says nothing when there is none (a cancelled build usually has no failed step)."""
     failed = [rec for rec in records if rec.get("result") == "failed" and rec.get("type") == "Task" and rec.get("log")]
 
     if not failed:
-        print("  (no failed steps with logs)")
+        if not quiet:
+            print("  (no failed steps with logs)")
         return
 
     print(f"\n--- Failed steps (build {build_id}) ---")
@@ -1391,13 +1394,26 @@ def print_build(session: requests.Session, remote: AdoRemote, build: dict) -> No
     print(f"  Finished : {finish}")
 
     failed = status == "completed" and result == "failed"
-    # a failed build's timeline is needed for its logs, so its errors are not swallowed
-    records = get_timeline_records(session, remote, build_id) if failed else []
-    warnings = build_warnings.ado_warning_count(records) if failed else warning_count_or_none(session, remote, build)
+    # A cancelled build can hold steps that failed before it was cancelled: those are reported too, so nobody
+    # requeues blind. Its timeline is best-effort, a failed build's is needed for its logs and is not swallowed.
+    cancelled = status == "completed" and result == "canceled"
+    records: list = []
+    if failed:
+        records = get_timeline_records(session, remote, build_id)
+    elif cancelled:
+        with contextlib.suppress(requests.RequestException):
+            records = get_timeline_records(session, remote, build_id)
+    has_timeline = failed or (cancelled and bool(records))
+    warnings = (
+        build_warnings.ado_warning_count(records) if has_timeline else warning_count_or_none(session, remote, build)
+    )
     if warnings:
         print(f"  {build_warnings.count_text(warnings, build_id)}")
     if failed:
         get_failed_step_logs(session, build_id, records)
+    elif cancelled:
+        with contextlib.suppress(requests.RequestException):  # the status is worth more than a missing log
+            get_failed_step_logs(session, build_id, records, quiet=True)
 
 
 def exit_if_blocked_on_approval(
@@ -1437,7 +1453,7 @@ def exit_if_blocked_on_approval(
         for b in pipeline_builds:
             print_build(session, remote, b)
         if show_retry_hint:
-            print(f"\n{retry_hint()}")
+            print(f"\n{retry_hint()}\n{pr_cancel.LOGS_HINT}")
         sys.exit(1)
     print(f"\nApprove (or authorize) at the link(s) above, then re-run `{rerun_cmd}`.")
     sys.exit(EXIT_NEEDS_APPROVAL)
@@ -1593,10 +1609,10 @@ def _status(
                 if cancelled:
                     print(f"\n{pr_cancel.cancelled_notice(cancellation(session, remote, pr_number, pipeline_builds))}")
                 if any(b.get("result") == "failed" for b in pipeline_builds):
-                    print(f"\n{retry_hint()}")
+                    print(f"\n{retry_hint()}\n{pr_cancel.LOGS_HINT}")
                     sys.exit(1)
                 if cancelled:
-                    print(f"\n{pr_cancel.REQUEUE_HINT}")
+                    print(f"\n{pr_cancel.REQUEUE_HINT}\n{pr_cancel.LOGS_HINT}")
                     sys.exit(1)
                 # Only worth suggesting `pr watch-deploy` once this PR's own pipeline(s) have
                 # actually finished (not just because the caller ran without --wait) --
