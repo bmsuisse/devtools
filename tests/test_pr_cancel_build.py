@@ -952,3 +952,19 @@ def test_cancelled_build_without_failed_steps_stays_quiet(monkeypatch, capsys) -
 def test_cancelled_build_survives_an_unreadable_timeline(monkeypatch, capsys) -> None:
     out = _print_cancelled_build(monkeypatch, capsys, requests.ConnectionError())
     assert "CANCELED" in out and "no failed steps" not in out
+
+
+def test_cancelled_build_survives_an_unreadable_step_log(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(pr_build, "get_timeline_records", lambda *a: _FAILED_BEFORE_CANCEL)
+    monkeypatch.setattr(pr_build, "warning_count_or_none", lambda *a: None)
+    session = MagicMock()
+    session.get.side_effect = requests.ConnectionError
+    build = {
+        "id": 7,
+        "status": "completed",
+        "result": "canceled",
+        "definition": {"name": "ci"},
+        "sourceVersion": "abcdef123",
+    }
+    pr_build.print_build(session, AdoRemote("o", "p", "r"), build)
+    assert "CANCELED" in capsys.readouterr().out

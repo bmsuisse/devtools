@@ -1409,8 +1409,11 @@ def print_build(session: requests.Session, remote: AdoRemote, build: dict) -> No
     )
     if warnings:
         print(f"  {build_warnings.count_text(warnings, build_id)}")
-    if failed or cancelled:
-        get_failed_step_logs(session, build_id, records, quiet=cancelled)
+    if failed:
+        get_failed_step_logs(session, build_id, records)
+    elif cancelled:
+        with contextlib.suppress(requests.RequestException):  # the status is worth more than a missing log
+            get_failed_step_logs(session, build_id, records, quiet=True)
 
 
 def exit_if_blocked_on_approval(
