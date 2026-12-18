@@ -5,7 +5,7 @@ description: >
   commands or repo-local scripts for: checking PR build/check status, creating
   a PR, creating a git worktree, committing and pushing files (with pre-flight
   checks), claiming an issue / work item (`bdt issue take`), showing an issue / work item and linking it to a parent / blockers (`bdt issue show`, `--parent`, `--blocked-by`, `--iteration`), finding issues addressed to you (`bdt issue search --for-me`), finding work items filed by business users (`bdt issue search --business-user`), waiting for / following issue comments (`bdt issue watch [--follow]`), a one-shot PR summary
-  (`bdt pr info`: link, build state, closed issues), querying Azure logs, and static checks (`bdt lint`: SQL/psycopg/arrowbricks rules, pydantic placement, tooling; `bdt check-files`: file-size limits and forbidden SQL joins; `bdt dead-code`:
+  (`bdt pr info`: link, build state, closed issues), reading a PR in full (`bdt pr show`: description, commits, all comments), querying Azure logs, and static checks (`bdt lint`: SQL/psycopg/arrowbricks rules, pydantic placement, tooling; `bdt check-files`: file-size limits and forbidden SQL joins; `bdt dead-code`:
   unreferenced .sql files and backend routes nothing calls), listing which env vars a repo defines (`bdt env get-keys`, names only). `bdt pr *` works against both Azure DevOps
   and GitHub — it auto-detects which one from the `origin` remote. Trigger
   whenever the user asks to check a build/PR status, create a PR, make a
@@ -184,6 +184,16 @@ line, failed ones with their log; `--all` prints succeeded logs too, `--step TEX
 where none is printed). Start here when `bdt pr status` reports a failure; GitHub has one log per job, not per step.
 `bdt pr status` also counts warnings (`12 Warnings (see with bdt pr warnings --build-id N)`); `bdt pr warnings [BUILD_ID]` lists them.
 Tools that only print their warnings (vite, pytest) are reported to the CI system by wrapping them: `bdt ci warnings -- bun run build`.
+
+## Read a PR
+
+```bash
+bdt pr show [--pr-id N] [--target-branch BRANCH] [--json]
+```
+
+One PR in full: state, branches, labels, description, commits and every comment (the plan and `Status` comments of a
+draft, review comments with their file). Use it instead of `gh pr view` / `az repos pr show` to pick up a PR without
+the session that wrote it. Also works for a PR with merge conflicts (`pr info` says whether it merges).
 
 ## PR summary
 
