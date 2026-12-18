@@ -145,6 +145,11 @@ def _pr_number(gh: GitHubClient, pr_id: int | None) -> int:
     return prs[0]["number"]
 
 
+def pr_number(gh: GitHubClient, pr_id: int | None) -> int:
+    """The number of the PR to read: `pr_id`, else the current branch's PR (the open one if there is one, else the latest closed/merged one)."""
+    return _pr_number(gh, pr_id)
+
+
 def _pr_rest(gh: GitHubClient, pr_id: int | None) -> dict:
     """The PR as `{number, title, body, headRefName, id, draft}` (REST: cheaper than `get_pr`, which also
     needs the check rollup), for the current branch's PR or `pr_id`."""
