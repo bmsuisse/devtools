@@ -238,7 +238,13 @@ def retry_hint() -> str:
     return "Hint: to retry just the failed stage(s)/job(s) instead of queuing a full rerun, run: `bdt pr retry`"
 
 
-def get_pr(session: requests.Session, remote: AdoRemote, source_branch: str, target_branch: str | None) -> dict:
+def get_pr(
+    session: requests.Session,
+    remote: AdoRemote,
+    source_branch: str,
+    target_branch: str | None,
+    check_merge: bool = True,
+) -> dict:
     """The PR from `source_branch` (active first, else the newest completed or abandoned one). `target_branch=None` doesn't filter on the target.
 
     Several active PRs from the branch (into different targets) are ambiguous: see `choose_pr`.
@@ -271,7 +277,7 @@ def get_pr(session: requests.Session, remote: AdoRemote, source_branch: str, tar
                 for i in items
             ]
             pr = items[choose_pr(source_branch, candidates)]
-            conflict = merge_conflict_message(pr)
+            conflict = merge_conflict_message(pr) if check_merge else None
             if conflict:
                 sys.exit(conflict)
             return pr
@@ -301,10 +307,11 @@ def get_active_prs(
     return r.json().get("value", [])
 
 
-def get_pr_by_id(session: requests.Session, remote: AdoRemote, pr_id: int) -> dict:
+def get_pr_by_id(session: requests.Session, remote: AdoRemote, pr_id: int, check_merge: bool = True) -> dict:
     """Fetch a PR directly by its ID -- for `--pr-id` overrides, where the caller wants to act
     on a specific PR without needing its source branch checked out locally (unlike `get_pr`,
-    which finds "the" PR by searching for a source/target branch pair).
+    which finds "the" PR by searching for a source/target branch pair). A PR the server reports as conflicting
+    (or whose merge failed) ends the program with that message, unless `check_merge` is off: `bdt pr show` reads such PRs too.
     """
     r = session.get(
         f"{_base_url(remote)}/_apis/git/repositories/{quote(remote.repo, safe='')}/pullrequests/{pr_id}",
@@ -313,7 +320,7 @@ def get_pr_by_id(session: requests.Session, remote: AdoRemote, pr_id: int) -> di
     )
     r.raise_for_status()
     pr = r.json()
-    conflict = merge_conflict_message(pr)
+    conflict = merge_conflict_message(pr) if check_merge else None
     if conflict:
         sys.exit(conflict)
     return pr

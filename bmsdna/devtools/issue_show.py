@@ -17,6 +17,11 @@ from bmsdna.devtools.issue_watch import Comment, format_comment
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
+def escape_control_chars(text: str) -> str:
+    """`text` with control characters other than newline and tab shown as `\\xNN`."""
+    return _CONTROL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 @dataclass(frozen=True)
 class IssueDetails:
     number: int
@@ -75,4 +80,4 @@ def format_details(details: IssueDetails, *, as_json: bool = False) -> str:
         lines += ["", f"Comments ({len(details.comments)}):"]
         for comment in details.comments:
             lines += ["", format_comment(comment)]
-    return _CONTROL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", "\n".join(lines))
+    return escape_control_chars("\n".join(lines))

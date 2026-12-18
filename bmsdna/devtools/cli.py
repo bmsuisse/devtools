@@ -57,6 +57,7 @@ from bmsdna.devtools import logs as logs_mod
 from bmsdna.devtools import pr_info as pr_info_mod
 from bmsdna.devtools import pr_list as pr_list_mod
 from bmsdna.devtools import pr_logs as pr_logs_mod
+from bmsdna.devtools import pr_show as pr_show_mod
 from bmsdna.devtools import pr_warnings as pr_warnings_mod
 from bmsdna.devtools import pull as pull_mod
 from bmsdna.devtools import translate as translate_mod
@@ -963,6 +964,36 @@ def pr_list(
         typer.echo(json.dumps([p.to_json_dict() for p in prs]))
     elif prs:
         typer.echo("\n".join(pr_list_mod.summary_text(p) for p in prs))
+
+
+@pr_app.command("show")
+def pr_show(
+    as_json: bool = typer.Option(False, "--json", help="Print one JSON document instead of text"),
+    target_branch: str | None = typer.Option(None, "--target-branch", help=_LOOKUP_TARGET_HELP),
+    pr_id: int | None = typer.Option(None, "--pr-id", help=_PR_ID_HELP),
+    pat: str | None = typer.Option(
+        None,
+        "--pat",
+        envvar=["AZURE_DEVOPS_EXT_PAT", "AZURE_DEVOPS_PAT"],
+        help="Azure DevOps PAT (else uses DefaultAzureCredential, e.g. your `az login`)",
+    ),
+) -> None:
+    """Show a PR in full (Azure DevOps or GitHub, auto-detected): state, branches, labels, description, commits and
+    every comment (review comments with their file) -- the PR opened from the current branch, or --pr-id directly.
+    A PR with merge conflicts is shown like any other; `bdt pr info` says whether it merges."""
+    remote = current_remote()
+    if isinstance(remote, GitHubRemote):
+        gh = require_gh()
+        number = gh_pr.pr_number(gh, gh_pr.resolve_pr_id(gh, pr_id, target_branch))
+        details = pr_show_mod.github_details(gh, number)
+    else:
+        session = ado_session(pat)
+        if pr_id is not None:
+            pr = pr_build.get_pr_by_id(session, remote, pr_id, check_merge=False)
+        else:
+            pr = pr_build.get_pr(session, remote, current_branch(), target_branch, check_merge=False)
+        details = pr_show_mod.ado_details(session, pr, remote)
+    typer.echo(pr_show_mod.format_details(details, as_json=as_json))
 
 
 @pr_app.command("retry")

@@ -1,7 +1,7 @@
 # bmsdna-devtools
 
 Shared developer tooling for BMS projects: PR build/check status and a
-one-shot PR summary (`bdt pr info`), PR creation, claiming an issue (`bdt issue take`), issue/work item creation and comments, finding issues addressed to an agent (`bdt issue search --for-me`), finding issues filed by business users (`bdt issue search --business-user`) and waiting for new comments (`bdt issue watch`), git worktrees (creation and
+one-shot PR summary (`bdt pr info`), reading a PR in full (`bdt pr show`), PR creation, claiming an issue (`bdt issue take`), issue/work item creation and comments, finding issues addressed to an agent (`bdt issue search --for-me`), finding issues filed by business users (`bdt issue search --business-user`) and waiting for new comments (`bdt issue watch`), git worktrees (creation and
 merged-worktree/orphaned-test-DB cleanup), a commit-and-push helper with
 pre-flight checks, Azure log queries, and static checks (`bdt lint`) for
 postgres/psycopg (and arrowbricks) SQL rules, pydantic-model placement, hand-wired HTTP access in
@@ -184,6 +184,22 @@ The active PRs of the current repo (Azure DevOps or GitHub), newest first: id, s
 otherwise (`open` = active; `closed` = abandoned, i.e. not merged); `--limit` defaults to 30. `--json` prints a list of
 `{number, title, state, draft, labels, url}` (`[]` when there is none). No build or merge state per PR, as that
 is a request each: `bdt pr info --pr-id N` has it.
+
+## `bdt pr show`
+
+```bash
+bdt pr show [--pr-id N] [--target-branch BRANCH] [--json]
+```
+
+One PR in full (the current branch's, or `--pr-id`): state (draft), source and target branch, author, labels, the
+description, the commits (oldest first, the first 50 with the total) and every comment, oldest first: conversation
+and review comments (with their file; on Azure DevOps the thread state when it is resolved or sits on a file).
+System messages and deleted comments are left out, and so is what a human never sees rendered (HTML comments,
+`<style>`/`<script>`); control characters are shown escaped. This is the read side of `bdt pr comment`: a draft PR's
+plan and `Status` comments are how someone else (or you, in a later session) picks the work up. A PR with merge
+conflicts is shown like any other; whether it merges is `bdt pr info`. `--json` prints one document
+`{number, title, url, state, draft, source, target, author, body, labels, commit_count, commits, comments: [{id, author,
+created_at, url, body, path, thread_status}]}`.
 
 ## `bdt pr info`
 
