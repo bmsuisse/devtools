@@ -31,7 +31,8 @@ from bmsdna.devtools.deps.versions import normalize_name
 
 DEFAULT_BASE = "dev"
 DEFAULT_BRANCH = "chore/vulnerability-bumps"
-PR_LABEL = "test-full"  # a dependency change is shared code: every project accepts the broadest test label
+PR_LABEL = "test-full"  # a dependency change is shared code: always the broadest test label
+MAX_BODY = 3900  # Azure DevOps allows 4000 characters in a PR description
 
 Snapshot = dict[str, set[str]]  # package name -> locked versions
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -466,17 +467,41 @@ def pr_title(report: FixReport) -> str:
 
 
 def pr_body(report: FixReport, issues: list[str]) -> str:
-    lines = [
+    head = [
         "In-range dependency bumps for known vulnerabilities (`bdt deps advisories`: OSV + CISA KEV), no major jumps.",
         "Lockfiles were written by `uv lock --upgrade-package` / `bun audit fix` / `cargo update --precise`, never by hand.",
-        "",
-        "## Fixed",
-        *[f"- {line}" for line in (_fixed_line(x) for x in report.fixed)],
     ]
+    tail_lines = ["", *[f"AB#{i}" for i in issues], "_Created by `bdt deps fix --pr`._"]
+    sections = [("Fixed", [_fixed_line(x) for x in report.fixed])]
     if report.remaining:
-        lines += ["", "## Still open (need a human)", *[f"- {_remaining_line(x)}" for x in report.remaining]]
-    lines += ["", *[f"AB#{i}" for i in issues], "_Created by `bdt deps fix --pr`._"]
-    return "\n".join(lines)
+        sections.append(("Still open (need a human)", [_remaining_line(x) for x in report.remaining]))
+    lines = [*head]
+    budget = MAX_BODY - len("\n".join([*head, *tail_lines])) - 200
+    for title, items in sections:
+        lines += ["", f"## {title}"]
+        for n, item in enumerate(items):
+            if len(item) + 3 > budget:
+                lines.append(f"- ... and {len(items) - n} more (the commit message lists every fix)")
+                budget = 0
+                break
+            lines.append(f"- {item}")
+            budget -= len(item) + 3
+    return "\n".join([*lines, *tail_lines])
+
+
+def pr_labels(worktree: Path) -> list[str]:
+    """`test-full`, plus the broadest choice of every other label group the repo's `[tool.bdt.pr.required_labels]` demands."""
+    labels = [PR_LABEL]
+    try:
+        from bmsdna.devtools.pr_labels import missing_label_groups, required_label_groups
+
+        missing = missing_label_groups(required_label_groups(worktree), labels)
+    except OSError, ValueError:
+        return labels
+    labels.extend(
+        next((c for c in choices if "full" in c.lower()), choices[0]) for choices in missing.values() if choices
+    )
+    return labels
 
 
 def _fixed_line(x: Fixed) -> str:
@@ -503,7 +528,7 @@ def publish(
         return PullRequest("skipped", title, base, branch, detail=detail)
     message = f"{title}\n\n" + "\n".join(f"- {_fixed_line(x)}" for x in report.fixed)
     for step in (
-        ["git", "checkout", "-q", "-b", branch],
+        ["git", "checkout", "-q", "-B", branch],  # -B: a leftover local branch of an earlier run must not block it
         ["git", "add", "-u"],
         ["git", "commit", "-q", "-m", message],
         ["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{branch}"],
@@ -513,7 +538,9 @@ def publish(
             detail = f"`{' '.join(step[:2])}` failed: {tail(done.stderr)}"
             report.incomplete.append(f"PR not created, {detail}")
             return PullRequest("failed", title, base, branch, detail=detail)
-    cmd = [*_bdt_argv(), "pr", "create", "--target", base, "--no-draft", "--label", PR_LABEL]
+    cmd = [*_bdt_argv(), "pr", "create", "--target", base, "--no-draft"]
+    for label in pr_labels(worktree):
+        cmd += ["--label", label]
     cmd += ["--title", title, "--description", pr_body(report, issues)]
     for issue in issues:
         cmd += ["--issue", issue]
