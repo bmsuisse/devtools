@@ -277,7 +277,7 @@ tables in `bdt.toml` (as `[<key>]`) or in `Cargo.toml` (as `[workspace.metadata.
   `[lints]` / `clippy.toml`) and a `cargo fmt` hook in `prek.toml`, not for `ty`/`ruff`/`pytest`. Fix those findings
   rather than passing `--no-tooling-check`. The SQL / pydantic / hand-wired HTTP rules, `bdt dead-code` and
   `bdt find-injection` only read `.py`/`.ts` files.
-- `bdt deps` reads `Cargo.lock`; `bdt cleanup` covers cargo/sccache/rustup caches and stale `target/`.
+- `bdt deps` reads `Cargo.lock`, and `bdt deps fix` bumps vulnerable crates in range (`cargo update pkg@old --precise fixed`); `bdt cleanup` covers cargo/sccache/rustup caches and stale `target/`.
 
 ## Static checks
 

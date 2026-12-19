@@ -111,6 +111,7 @@ def test_find_lockfiles_skips_vendored_and_worktree_dirs(tmp_path: Path) -> None
         "frontend/node_modules/x/bun.lock",
         ".venv/uv.lock",
         ".worktrees/a/uv.lock",
+        ".claude/worktrees/b/uv.lock",
     ):
         target = tmp_path / rel
         target.parent.mkdir(parents=True, exist_ok=True)

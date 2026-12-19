@@ -1,4 +1,4 @@
-"""`bdt deps affected` / `bdt deps advisories`: read-only, they never edit a file or lock."""
+"""`bdt deps affected` / `bdt deps advisories` are read-only, they never edit a file or lock; `bdt deps fix` bumps."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Annotated
 
 import typer
 
+from bmsdna.devtools.deps import fix as fix_mod
 from bmsdna.devtools.deps import heavy as heavy_mod
 from bmsdna.devtools.deps.advisories import DEFAULT_COOLDOWN_DAYS, ScanResult, scan
 from bmsdna.devtools.deps.cooldown import CooldownResult, changed_packages, check
@@ -314,3 +315,87 @@ def heavy(
         any_heavy = any_heavy or verdict.heavy
         typer.echo(f"{'HEAVY ' if verdict.heavy else 'ok    '}{verdict.summary}")
     raise typer.Exit(EXIT_FOUND if any_heavy else 0)
+
+
+def _fix_scanner(cooldown_days: float) -> fix_mod.Scanner:
+    def scan_dir(root: Path) -> ScanResult:
+        try:
+            lockfiles = find_lockfiles([root])
+            if not lockfiles:
+                return ScanResult()
+            return scan(
+                [read_lockfile(p) for p in lockfiles], OsvClient(), cooldown_days=cooldown_days, now=datetime.now(UTC)
+            )
+        except LockfileError as exc:
+            typer.echo(f"bdt deps: {exc}", err=True)
+            raise typer.Exit(EXIT_SETUP) from exc
+        except DataError as exc:
+            typer.echo(f"bdt deps: OSV could not be queried, no result: {exc}", err=True)
+            raise typer.Exit(EXIT_INCOMPLETE) from exc
+
+    return scan_dir
+
+
+@deps_app.command("fix")
+def fix(
+    path: Annotated[
+        Path | None,
+        typer.Option(
+            "--path",
+            help="Project directory (a git repo or a folder in one) to scan and fix. Default: the current directory.",
+        ),
+    ] = None,
+    pr: Annotated[
+        bool,
+        typer.Option(
+            "--pr",
+            help="Fix a scratch worktree of origin/<--base> and open ONE PR (label test-full, auto-complete) from it. Your own checkout is not touched.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Do everything in the scratch worktree, but push nothing and open no PR.")
+    ] = False,
+    base: Annotated[
+        str, typer.Option("--base", help="Branch the fixes are based on and the PR targets (with --pr / --dry-run).")
+    ] = fix_mod.DEFAULT_BASE,
+    branch: Annotated[str, typer.Option("--branch", help="Branch name for the PR.")] = fix_mod.DEFAULT_BRANCH,
+    issue: Annotated[
+        list[str] | None, typer.Option("--issue", help="Work item / issue to link in the PR (repeatable).")
+    ] = None,
+    cooldown_days: Annotated[
+        float, typer.Option("--cooldown-days", help="The project's dependency cooldown (see the maintenance skill).")
+    ] = DEFAULT_COOLDOWN_DAYS,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable report on stdout.")] = False,
+) -> None:
+    """Fix vulnerable locked dependencies (uv.lock, bun.lock, Cargo.lock) with bumps that stay in the same major version:
+    `bdt deps advisories`, then `uv lock --upgrade-package` / `bun audit fix` / `cargo update --precise` for every `bump`
+    finding, then a re-scan. A bump that moves another package to a new major is undone. Whatever is still affected is a
+    warning on stderr; the report is JSON with --json. Without --pr / --dry-run the lockfiles are edited in place.
+    Exit 0 nothing is left affected, 1 something is (listed), 2 setup error, 3 incomplete (OSV, scan or PR failed)."""
+    root = (path or Path.cwd()).resolve()
+    if not root.is_dir():
+        typer.echo(f"bdt deps: not a directory: {root}", err=True)
+        raise typer.Exit(EXIT_SETUP)
+    try:
+        report = fix_mod.run_fix(
+            root, _fix_scanner(cooldown_days), pr=pr, dry_run=dry_run, base=base, branch=branch, issues=issue or []
+        )
+    except RuntimeError as exc:
+        typer.echo(f"bdt deps: {exc}", err=True)
+        raise typer.Exit(EXIT_SETUP) from exc
+    if as_json:
+        typer.echo(json.dumps(dataclasses.asdict(report), indent=2))
+    else:
+        for item in report.fixed:
+            typer.echo(f"fixed: {fix_mod._fixed_line(item)}")
+        for note in report.notes:
+            typer.echo(f"note: {note}")
+        if report.pr:
+            typer.echo(f"PR: {report.pr.url or report.pr.detail or report.pr.state}")
+        if not (report.fixed or report.remaining or report.incomplete):
+            typer.echo("bdt deps: nothing to fix")
+    for item in report.remaining:
+        typer.echo(f"WARNING {fix_mod._remaining_line(item)}", err=True)
+    for reason in report.incomplete:
+        typer.echo(f"WARNING {reason}", err=True)
+    raise typer.Exit(report.exit_code)

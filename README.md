@@ -68,7 +68,7 @@ Rust is a first-class citizen: nothing in `bdt` needs a `pyproject.toml`.
   ```
 - **`bdt lint`** — the tooling check (above) asks a Rust repo for `rust-toolchain.toml`, clippy config and a
   `cargo fmt` prek hook instead of `ty`/`ruff`/`pytest`.
-- **`bdt deps`** — reads `Cargo.lock` (crates.io), see [`bdt deps`](#bdt-deps-affected--bdt-deps-advisories--bdt-deps-cooldown).
+- **`bdt deps`** — reads `Cargo.lock` (crates.io), see [`bdt deps`](#bdt-deps-affected--bdt-deps-advisories--bdt-deps-cooldown--bdt-deps-fix).
 - **`bdt cleanup`** — cargo / sccache / rustup caches and stale `target/` directories (next to a `Cargo.toml`).
 - **Not Python-only anymore, but still Python/TypeScript-specific**: the SQL, pydantic and hand-wired HTTP rules of
   `bdt lint`, `bdt dead-code` and `bdt find-injection` only read `.py` / `.ts` files.
@@ -1529,13 +1529,13 @@ catch-all, service-to-service endpoints and an external API folder.
 then on only *new* unused routes fail -- and a baseline line whose route has since been deleted, excluded or
 used is reported as `api-route-baseline-stale`, so the list can only shrink.
 
-## `bdt deps affected` / `bdt deps advisories` / `bdt deps cooldown`
+## `bdt deps affected` / `bdt deps advisories` / `bdt deps cooldown` / `bdt deps fix`
 
-Security incidents and supply chain attacks (bmsuisse/devtools#113): which locked dependencies are touched? All
-commands only read: they never edit a file, a lock or an environment. They cover `uv.lock` (PyPI), `bun.lock` (npm),
+Security incidents and supply chain attacks (bmsuisse/devtools#113): which locked dependencies are touched? `affected`, `advisories` and `cooldown`
+only read: they never edit a file, a lock or an environment (`fix` below does). They cover `uv.lock` (PyPI), `bun.lock` (npm),
 Gradle (Maven: `gradle.lockfile` and the version catalog `gradle/libs.versions.toml`), `Cargo.lock` (crates.io) and NuGet's
 `packages.lock.json` below each `--path` (default: the current directory; `node_modules`, virtualenvs, `.git`, `.gradle`,
-Rust `target` and `.worktrees` are skipped). Cargo and NuGet are read from the lockfile only: the version ranges live in
+Rust `target`, `.worktrees` and `.claude` are skipped). Cargo and NuGet are read from the lockfile only: the version ranges live in
 `Cargo.toml` / the project files, so a `blocked` status (fix outside the declared range) is not computed for them. A NuGet
 project needs `RestorePackagesWithLockFile` to have a `packages.lock.json`.
 Git, path, alias and workspace sources, and Gradle entries without an exact version in the catalog (managed by a BOM, or a
@@ -1566,6 +1566,32 @@ which nuget.org dates 1900, counts as unknown). `--base REV` looks only at versi
 up. `--exempt NAME` (repeatable, `group:artifact` for Maven) lets one package through: the per-invocation exception for a
 security fix younger than the cooldown, as for uv and bun. Exit 0 none inside the cooldown (or all exempt), 1 a version
 inside it, 2 setup error, 3 a release time could not be read; a version without a public release time is listed, not failed.
+
+### `bdt deps fix`: bump what is vulnerable, in range, one PR
+
+```bash
+bdt deps fix                                   # fix the lockfiles in this checkout in place (then review and commit)
+bdt deps fix --dry-run --base dev              # try it on a scratch worktree of origin/dev, change and push nothing
+bdt deps fix --pr --base dev --issue 12345     # ... and open ONE PR into dev: label test-full, auto-complete
+bdt deps fix --path ~/projects/OneSales --json # machine-readable report (fixed, remaining, notes, incomplete, pr)
+```
+
+Runs `advisories`, then for every `bump` finding (the fix is older than the cooldown) the package manager's own
+command, then a re-scan: `uv lock --upgrade-package "pkg>=fixed,<next major"` (all packages in one call, one by one
+if that fails), `bun audit fix` (+ `bun update pkg` for a direct dependency still behind) and
+`cargo update pkg@old --precise fixed`. Lockfiles are never edited by hand. It stays **inside the locked major** (for
+`0.x` inside the minor): a fix that needs a major bump, and a bump that would replace another package's major, are left
+alone and undone. Gradle and NuGet are not bumped. What is still affected afterwards (no fix, outside the declared
+range, a dependent's range holds it back, a major, inside the cooldown, Gradle/NuGet) is listed as `WARNING` on stderr
+and in `remaining`, with the next step. Exit 0 nothing is left affected, 1 something is, 2 setup error, 3 incomplete
+(OSV, a scan or the PR failed). Changes that fix nothing are reverted.
+
+`--pr` and `--dry-run` never touch your checkout: they fetch `origin/<--base>` (default `dev`; the PR targets it too)
+into a throwaway worktree, fix there, and with `--pr` push the branch `--branch` (default `chore/vulnerability-bumps`)
+and run `bdt pr create --no-draft --label test-full -- --auto-complete`. Auto-complete still waits for the target
+branch's build policies and approvals. If the branch already exists on origin the PR is skipped (delete it to propose
+again). `AZURE_DEVOPS_EXT_PAT`, when set, is also used for git against dev.azure.com and for private uv indexes
+declared in `pyproject.toml`/`uv.toml`. Run it per repo; a fleet (all repos of a meta-repo) is a loop around it.
 
 ## `bdt deps heavy`
 

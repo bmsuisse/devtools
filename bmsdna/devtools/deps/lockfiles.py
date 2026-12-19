@@ -25,8 +25,8 @@ LOCKFILE_NAMES = {
     "Cargo.lock": "crates.io",
     "packages.lock.json": "NuGet",
 }
-_SKIP_DIRS = frozenset(
-    {"node_modules", ".venv", "venv", ".git", ".worktrees", "__pycache__", ".tox", ".gradle", "target"}
+SKIP_DIRS = frozenset(
+    {"node_modules", ".venv", "venv", ".git", ".worktrees", ".claude", "__pycache__", ".tox", ".gradle", "target"}
 )
 
 
@@ -66,7 +66,7 @@ class LockfileContent:
 
 def find_lockfiles(roots: Iterable[Path]) -> list[Path]:
     """Every `uv.lock` / `bun.lock` / `gradle.lockfile` / `gradle/*.versions.toml` / `Cargo.lock` / `packages.lock.json`
-    below the roots; `node_modules`, virtualenvs, `.git`, `.gradle`, Rust `target` and `.worktrees` are not entered (a root that itself lives inside one is still scanned)."""
+    below the roots; `node_modules`, virtualenvs, `.git`, `.gradle`, Rust `target`, `.worktrees` and `.claude` are not entered (a root that itself lives inside one is still scanned)."""
     found: list[Path] = []
     errors: list[str] = []
     for root in roots:
@@ -76,7 +76,7 @@ def find_lockfiles(roots: Iterable[Path]) -> list[Path]:
         for dirpath, dirnames, filenames in os.walk(
             root, onerror=lambda exc: errors.append(f"{exc.filename}: {exc.strerror}")
         ):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             found.extend(Path(dirpath) / name for name in sorted(filenames) if is_lockfile(Path(dirpath) / name))
     if errors:  # an unreadable directory may hide a lockfile: the scan is incomplete, not clean
         raise LockfileError(f"cannot read directory ({'; '.join(errors)})")
