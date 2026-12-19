@@ -503,7 +503,7 @@ def publish(
         return PullRequest("skipped", title, base, branch, detail=detail)
     message = f"{title}\n\n" + "\n".join(f"- {_fixed_line(x)}" for x in report.fixed)
     for step in (
-        ["git", "checkout", "-q", "-b", branch],
+        ["git", "checkout", "-q", "-B", branch],  # -B: a leftover local branch of an earlier run must not block it
         ["git", "add", "-u"],
         ["git", "commit", "-q", "-m", message],
         ["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{branch}"],

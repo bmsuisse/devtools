@@ -383,3 +383,12 @@ def test_path_missing_on_the_base_branch_is_a_setup_error(repo: tuple[Path, Path
     (work / "newdir").mkdir()
     with pytest.raises(RuntimeError, match="does not exist on origin/main"):
         fix_mod.run_fix(work / "newdir", make_scanner([]), pr=False, dry_run=True, base="main", run=FakeTools())
+
+
+def test_a_leftover_local_branch_does_not_block_the_pr(repo: tuple[Path, Path]) -> None:
+    _, work = repo
+    git(work, "branch", "chore/vulnerability-bumps")  # e.g. from an earlier run that never pushed
+    report = fix_mod.run_fix(
+        work, make_scanner([Vuln("urllib3", "2.7.0", "2.8.0")]), pr=True, dry_run=False, base="main", run=FakeTools()
+    )
+    assert report.pr is not None and report.pr.state == "created" and not report.incomplete
