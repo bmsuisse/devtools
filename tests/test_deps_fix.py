@@ -392,3 +392,32 @@ def test_a_leftover_local_branch_does_not_block_the_pr(repo: tuple[Path, Path]) 
         work, make_scanner([Vuln("urllib3", "2.7.0", "2.8.0")]), pr=True, dry_run=False, base="main", run=FakeTools()
     )
     assert report.pr is not None and report.pr.state == "created" and not report.incomplete
+
+
+def test_pr_body_stays_under_the_azure_devops_limit() -> None:
+    fixed = [
+        fix_mod.Fixed("uv.lock", f"package-{i}", "1.0.0", "1.0.1", [f"GHSA-{i}-aaaa-bbbb"] * 3, "high")
+        for i in range(80)
+    ]
+    report = fix_mod.FixReport("/x", fixed=fixed)
+    body = fix_mod.pr_body(report, ["7"])
+    assert (
+        len(body) < 4000
+        and "more (the commit message lists every fix)" in body
+        and "AB#7" in body
+        and body.rstrip().endswith("`bdt deps fix --pr`._")
+    )
+
+
+def test_extra_required_label_groups_get_their_broadest_label(repo: tuple[Path, Path]) -> None:
+    _, work = repo
+    (work / "pyproject.toml").write_text(
+        '[tool.bdt.pr.required_labels]\ne2e_area = ["e2e-orders", "e2e-full"]\n', encoding="utf-8"
+    )
+    assert fix_mod.pr_labels(work) == ["test-full", "e2e-full"]
+    (work / "pyproject.toml").write_text(
+        '[tool.bdt.pr.required_labels]\ntype = ["bug", "test-full"]\n', encoding="utf-8"
+    )
+    assert fix_mod.pr_labels(work) == ["test-full"]  # already satisfied
+    (work / "pyproject.toml").unlink()
+    assert fix_mod.pr_labels(work) == ["test-full"]
