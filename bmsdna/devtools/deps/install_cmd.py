@@ -19,6 +19,8 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 _WRAPPERS = {"nohup", "setsid", "time", "command", "exec", "env", "sudo", "timeout", "xargs", "builtin"}
 _KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}"}
 _SHELL_PUNCT = set(";&|()\n")
+# `2>`, `>>log.txt`, `</dev/null`; only at the start of a word, so a quoted `"torch>=2"` stays a spec
+_REDIRECTION = re.compile(r"\d*[<>]+(.*)", re.DOTALL)
 _PROGRAMS = re.compile(r"(uv|uvx|pip[\d.]*|python[\d.]*|bun|bunx|npm|npx|pnpm|pnpx|yarn|cargo)")
 # options that take a value which is not a package: `pip install -r requirements.txt`
 _VALUE_FLAGS = {
@@ -46,7 +48,7 @@ class Install:
 
 
 def split_simple_commands(command: str) -> list[list[str]]:
-    """Split a command line into simple commands, respecting quotes and line continuations."""
+    """Split a command line into simple commands without redirections, respecting quotes and line continuations."""
     command = command.replace("\\\n", "")
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace = " \t\r"
@@ -56,9 +58,17 @@ def split_simple_commands(command: str) -> list[list[str]]:
     except ValueError:
         tokens = command.split()
     out: list[list[str]] = [[]]
+    target_next = False
     for tok in tokens:
+        if target_next and tok == "&":  # `2>&1` arrives as `2>`, `&`, `1`
+            continue
+        is_target, target_next = target_next, False
         if tok and set(tok) <= _SHELL_PUNCT:
             out.append([])
+        elif is_target:
+            continue
+        elif redirection := _REDIRECTION.fullmatch(tok):
+            target_next = not redirection.group(1)
         else:
             out[-1].append(tok)
     return out
