@@ -36,7 +36,7 @@ MAX_PAGES = 100  # backstop: OSV pages hold up to 1000 advisories, no package ha
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_SECS = 1.0
 MAX_RETRY_AFTER_SECS = 60.0  # never let a registry park the scan for longer than this
-REGISTRY_TRIP_AFTER = 3  # consecutive unreachable lookups after which an ecosystem is skipped for the rest of the run
+REGISTRY_TRIP_AFTER = 3  # (not Maven: it spans several hosts, one down fallback must not hide Central) consecutive unreachable lookups after which an ecosystem is skipped for the rest of the run
 
 PackageQuery = tuple[Ecosystem, str, str]  # ecosystem, name, version
 
@@ -78,7 +78,7 @@ def _retry_delay(response: requests.Response | None, attempt: int) -> float:
         except ValueError:
             try:
                 wanted = (parsedate_to_datetime(stamp) - datetime.now(UTC)).total_seconds()
-            except TypeError, ValueError:
+            except TypeError, ValueError, OverflowError:
                 wanted = 0.0
         delay = max(delay, wanted)
     return min(delay, MAX_RETRY_AFTER_SECS)
@@ -226,7 +226,8 @@ class OsvClient:
         key: PackageQuery = (ecosystem, name, version)
         if key not in self._release_times:
             npm_known = ecosystem == "npm" and name in self._npm_times  # answered from memory, no request needed
-            if self._unreachable.get(ecosystem, 0) >= REGISTRY_TRIP_AFTER and not npm_known:
+            tripped = ecosystem != "Maven" and self._unreachable.get(ecosystem, 0) >= REGISTRY_TRIP_AFTER
+            if tripped and not npm_known:
                 self._release_times[key] = f"{ecosystem} registry skipped: unreachable earlier in this run"
             else:
                 try:

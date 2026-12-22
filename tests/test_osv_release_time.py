@@ -195,3 +195,14 @@ def test_cached_failures_raise_a_fresh_error_each_time() -> None:
         errors.append(info.value)
     assert errors[0] is not errors[1]
     assert str(errors[0]) == str(errors[1])
+
+
+def test_maven_is_never_skipped_by_the_breaker_and_overflowing_retry_after_is_ignored(sleeps: list[float]) -> None:
+    session = FakeSession({"repo1.maven.org": MAVEN_OK})
+    client = OsvClient(session=session)  # type: ignore[arg-type]
+    client._unreachable["Maven"] = osv.REGISTRY_TRIP_AFTER
+    assert client.release_time("Maven", "org.foo:bar", "1.0.0") is not None
+    answers = iter([FakeResponse(503, headers={"Retry-After": "Fri, 01 Jan 99999 00:00:00 GMT"}), PYPI_OK])
+    client = OsvClient(session=FakeSession({"pypi.org": lambda: next(answers)}))  # type: ignore[arg-type]
+    assert client.release_time("PyPI", "requests", "1.0.0") is not None
+    assert sleeps == [osv.RETRY_BACKOFF_SECS]
