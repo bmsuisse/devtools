@@ -58,7 +58,7 @@ wheels = [
 
 [[package]]
 name = "bmsdna-devtools"
-version = "1.19.2"
+version = "1.19.3"
 source = { editable = "." }
 dependencies = [
     { name = "azure-identity" },
