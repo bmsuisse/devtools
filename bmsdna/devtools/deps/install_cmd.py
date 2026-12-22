@@ -8,6 +8,7 @@ error-prone, and a stray match costs less than a missed install).
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from dataclasses import dataclass, replace
@@ -126,7 +127,8 @@ def _exec_arg(args: list[str], cwd: Path | None) -> list[str]:
     """What `bunx|npx <pkg>` would fetch: nothing if a `node_modules/.bin` above `cwd` already has it."""
     first = _first_arg(args)
     # `-p other-pkg tool` fetches `other-pkg` even when `tool` is local
-    if first and cwd and not any(a == "-p" or a.startswith("--package") for a in args):
+    flags = args[: args.index(first[0])] if first else []  # `tsc -p x`: that `-p` is the tool's own
+    if first and cwd and not any(a == "-p" or a.startswith("--package") for a in [*flags, *first]):
         bins = [d / "node_modules" / ".bin" for d in (cwd, *cwd.parents)]
         if any((b / f"{first[0]}{ext}").is_file() for b in bins for ext in ("", ".exe", ".cmd", ".bunx")):
             return []
@@ -192,7 +194,9 @@ def installs(command: str, cwd: str = "") -> list[Install]:
     here = Path(cwd) if cwd else None
     for tokens in split_simple_commands(command):
         if here and len(tokens) == 2 and tokens[0] == "cd":
-            here /= tokens[1]
+            # normalised so `..` really leaves a folder; unknown target (`~`, `$DIR`, `-`): trust no local bin
+            target = Path(os.path.normpath(here / tokens[1]))
+            here = target if target.is_dir() else None
         ecosystem, specs = _specs(tokens, here)
         for spec in specs:
             if install := parse_spec(ecosystem, spec):

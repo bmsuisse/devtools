@@ -73,3 +73,8 @@ def test_bunx_of_a_tool_in_node_modules_installs_nothing(tmp_path):
     assert installs("bun x biome check", str(tmp_path / "app")) == []
     assert [i.name for i in installs("bunx cowsay hi", str(tmp_path))] == ["cowsay"]
     assert installs("npx -p cowsay biome", str(tmp_path)) != []
+    assert installs("bunx biome -p tsconfig.json", str(tmp_path)) == []
+    (tmp_path / "app" / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "app" / "node_modules" / ".bin" / "tsc").touch()
+    assert installs("cd .. && bunx tsc", str(tmp_path / "app")) != []
+    assert installs("cd $DIR && bunx tsc", str(tmp_path / "app")) != []
