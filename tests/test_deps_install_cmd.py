@@ -25,6 +25,9 @@ def names(command: str) -> list[tuple[str, str]]:
         ("cd app && FOO=1 bun install zod && bun run build", [("npm", "zod")]),
         ("if true; then uv add x; fi", [("PyPI", "x")]),
         ("timeout 30 pip install requests", [("PyPI", "requests")]),
+        ("bun add zod 2>&1 | tail -3", [("npm", "zod")]),
+        ("bun add > log.txt 2>&1 zod && uv add x", [("npm", "zod"), ("PyPI", "x")]),
+        ("uv add 'torch>=2' 2>/dev/null", [("PyPI", "torch")]),
     ],
 )
 def test_finds_installed_packages(command: str, expected: list[tuple[str, str]]) -> None:
@@ -36,6 +39,8 @@ def test_finds_installed_packages(command: str, expected: list[tuple[str, str]])
     [
         "uv sync",
         "bun install",
+        "cd app && bun install --frozen-lockfile 2>&1 | tail -3",
+        "bun install >> log.txt 2> err.txt",
         "pip install -r requirements.txt",
         "uv pip install -r requirements.txt -c constraints.txt",
         "uv add -r requirements.txt --index-url https://x.example/simple",
