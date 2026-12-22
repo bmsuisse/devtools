@@ -35,12 +35,18 @@ BATCH_SIZE = 500
 MAX_PAGES = 100  # backstop: OSV pages hold up to 1000 advisories, no package has anywhere near that many
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_SECS = 1.0
+MAX_RETRY_AFTER_SECS = 60.0  # never let a registry park the scan for longer than this
+REGISTRY_TRIP_AFTER = 3  # (not Maven: it spans several hosts, one down fallback must not hide Central) consecutive unreachable lookups after which an ecosystem is skipped for the rest of the run
 
 PackageQuery = tuple[Ecosystem, str, str]  # ecosystem, name, version
 
 
 class DataError(RuntimeError):
     """OSV, KEV or a registry could not be read completely."""
+
+
+class RegistryUnreachableError(DataError):
+    """Every retry against one URL failed (network error, 429 or 5xx)."""
 
 
 class AdvisorySource(Protocol):
@@ -62,15 +68,36 @@ def _parse_time(text: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def _retry_delay(response: requests.Response | None, attempt: int) -> float:
+    """Linear backoff, or the server's `Retry-After` (seconds or HTTP date, capped) when it sent one."""
+    delay = RETRY_BACKOFF_SECS * (attempt + 1)
+    stamp = response.headers.get("Retry-After") if response is not None else None
+    if stamp:
+        try:
+            wanted = float(stamp)
+        except ValueError:
+            try:
+                wanted = (parsedate_to_datetime(stamp) - datetime.now(UTC)).total_seconds()
+            except TypeError, ValueError, OverflowError:
+                wanted = 0.0
+        delay = max(delay, wanted)
+    return min(delay, MAX_RETRY_AFTER_SECS)
+
+
 class OsvClient:
     def __init__(self, session: requests.Session | None = None) -> None:
         self._session = session or requests.Session()
         self._vulns: dict[str, dict[str, Any]] = {}
         self._npm_times: dict[str, dict[str, str]] = {}
+        # One entry per (ecosystem, name, version): the registries are asked once per run, however many lockfiles lock
+        # it. A lookup that failed is remembered too, so a failing registry is not retried for every finding.
+        self._release_times: dict[PackageQuery, datetime | str | None] = {}  # a str is the message of a failed lookup
+        self._unreachable: dict[str, int] = {}  # consecutive lookups per ecosystem that exhausted their retries
 
     def _request(self, method: str, url: str, *, allow_404: bool = False, **kwargs: Any) -> Any:
         last: Exception | None = None
         for attempt in range(RETRY_ATTEMPTS):
+            response: requests.Response | None = None
             try:
                 response = self._session.request(method, url, timeout=HTTP_TIMEOUT_SECS, **kwargs)
             except requests.RequestException as exc:
@@ -87,8 +114,9 @@ class OsvClient:
                         return response.json()
                     except ValueError as exc:
                         raise DataError(f"{url} returned invalid JSON") from exc
-            time.sleep(RETRY_BACKOFF_SECS * (attempt + 1))
-        raise DataError(f"{url} unreachable: {last}")
+            if attempt + 1 < RETRY_ATTEMPTS:
+                time.sleep(_retry_delay(response, attempt))
+        raise RegistryUnreachableError(f"{url} unreachable: {last}")
 
     def query_batch(self, packages: Sequence[PackageQuery]) -> dict[PackageQuery, list[str]]:
         """Advisory ids per (ecosystem, name, version); follows every `next_page_token`."""
@@ -142,6 +170,7 @@ class OsvClient:
             url = f"{repo}/{path}"
             last: Exception | None = None
             for attempt in range(RETRY_ATTEMPTS):
+                response: requests.Response | None = None
                 try:
                     response = self._session.head(url, timeout=HTTP_TIMEOUT_SECS, allow_redirects=True)
                 except requests.RequestException as exc:
@@ -161,9 +190,10 @@ class OsvClient:
                             return parsedate_to_datetime(stamp).astimezone(UTC)
                         except (TypeError, ValueError) as exc:
                             raise DataError(f"{url} has an unreadable Last-Modified header {stamp!r}") from exc
-                time.sleep(RETRY_BACKOFF_SECS * (attempt + 1))
+                if attempt + 1 < RETRY_ATTEMPTS:
+                    time.sleep(_retry_delay(response, attempt))
             else:
-                raise DataError(f"{url} unreachable: {last}")
+                raise RegistryUnreachableError(f"{url} unreachable: {last}")
         return None
 
     def _crates_release_time(self, name: str, version: str) -> datetime | None:
@@ -191,6 +221,31 @@ class OsvClient:
         return None if published.year < 2000 else published
 
     def release_time(self, ecosystem: Ecosystem, name: str, version: str) -> datetime | None:
+        """Memoised `_fetch_release_time`: one registry lookup per (ecosystem, name, version) per run, negative results
+        and failures included. After `REGISTRY_TRIP_AFTER` consecutive unreachable lookups an ecosystem is skipped."""
+        key: PackageQuery = (ecosystem, name, version)
+        if key not in self._release_times:
+            npm_known = ecosystem == "npm" and name in self._npm_times  # answered from memory, no request needed
+            tripped = ecosystem != "Maven" and self._unreachable.get(ecosystem, 0) >= REGISTRY_TRIP_AFTER
+            if tripped and not npm_known:
+                self._release_times[key] = f"{ecosystem} registry skipped: unreachable earlier in this run"
+            else:
+                try:
+                    self._release_times[key] = self._fetch_release_time(ecosystem, name, version)
+                    if not npm_known:
+                        self._unreachable[ecosystem] = 0
+                except RegistryUnreachableError as exc:
+                    self._release_times[key] = str(exc)
+                    self._unreachable[ecosystem] = self._unreachable.get(ecosystem, 0) + 1
+                except DataError as exc:
+                    self._release_times[key] = str(exc)
+                    self._unreachable[ecosystem] = 0  # the registry answered, so it is not down
+        cached = self._release_times[key]
+        if isinstance(cached, str):
+            raise DataError(cached)
+        return cached
+
+    def _fetch_release_time(self, ecosystem: Ecosystem, name: str, version: str) -> datetime | None:
         """When the version was published: the youngest file for PyPI (uv gates per file), `time[version]` for npm
         (bun's source), `created_at` for crates.io, `published` for NuGet, the POM's `Last-Modified` for Maven. None when the registry doesn't know it (private package)."""
         if ecosystem == "Maven":
