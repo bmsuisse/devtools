@@ -1,17 +1,18 @@
 """Which registry packages does a shell command install? (`bdt deps heavy --hook` reads Bash commands of an agent.)
 
 `installs("cd x && uv add torch")` returns what the command would add or run: `uv add`, `uv pip install`,
-`uv run --with`, `pip install`, `bun|npm|pnpm|yarn add|install`, `bunx|npx <pkg>`. Local paths, URLs and git specs are
-skipped, they are not registry packages. Heredoc bodies are not stripped (parsing them without a real shell is
+`uv run --with`, `pip install`, `bun|npm|pnpm|yarn add|install`, `bunx|npx <pkg>`. Local paths, URLs, git specs and a `bunx`
+of a tool already in `node_modules/.bin` are skipped, they install nothing from a registry. Heredoc bodies are not stripped (parsing them without a real shell is
 error-prone, and a stray match costs less than a missed install).
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from dataclasses import dataclass, replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from bmsdna.devtools.deps.versions import Ecosystem, normalize_name
 
@@ -122,7 +123,19 @@ def _first_arg(args: list[str]) -> list[str]:
     return _positional(args)[:1]
 
 
-def _specs(tokens: list[str]) -> tuple[Ecosystem, list[str]]:
+def _exec_arg(args: list[str], cwd: Path | None) -> list[str]:
+    """What `bunx|npx <pkg>` would fetch: nothing if a `node_modules/.bin` above `cwd` already has it."""
+    first = _first_arg(args)
+    # `-p other-pkg tool` fetches `other-pkg` even when `tool` is local
+    flags = args[: args.index(first[0])] if first else []  # `tsc -p x`: that `-p` is the tool's own
+    if first and cwd and not any(a == "-p" or a.startswith("--package") for a in [*flags, *first]):
+        bins = [d / "node_modules" / ".bin" for d in (cwd, *cwd.parents)]
+        if any((b / f"{first[0]}{ext}").is_file() for b in bins for ext in ("", ".exe", ".cmd", ".bunx")):
+            return []
+    return first
+
+
+def _specs(tokens: list[str], cwd: Path | None) -> tuple[Ecosystem, list[str]]:
     """(ecosystem, package specs) a simple command would install or run; no specs if it is not an install."""
     while tokens and (_ASSIGNMENT.match(tokens[0]) or tokens[0] in _KEYWORDS):
         tokens = tokens[1:]
@@ -150,12 +163,12 @@ def _specs(tokens: list[str]) -> tuple[Ecosystem, list[str]]:
     if prog == "cargo" and args[:1] in (["add"], ["install"]):
         return "crates.io", _positional(args[1:])
     if prog in ("bunx", "npx", "pnpx"):
-        return "npm", _first_arg(args)
+        return "npm", _exec_arg(args, cwd)
     if prog in ("bun", "npm", "pnpm", "yarn"):
         if args[:1] in (["add"], ["install"], ["i"]):
             return "npm", _positional(args[1:])
         if prog == "bun" and args[:1] == ["x"]:
-            return "npm", _first_arg(args[1:])
+            return "npm", _exec_arg(args[1:], cwd)
     return "PyPI", []
 
 
@@ -176,10 +189,15 @@ def parse_spec(ecosystem: Ecosystem, spec: str) -> Install | None:
     return Install(ecosystem, normalize_name(ecosystem, name), pin.group(1) if pin else None, spec)
 
 
-def installs(command: str) -> list[Install]:
+def installs(command: str, cwd: str = "") -> list[Install]:
     out: list[Install] = []
+    here = Path(cwd) if cwd else None
     for tokens in split_simple_commands(command):
-        ecosystem, specs = _specs(tokens)
+        if here and len(tokens) == 2 and tokens[0] == "cd":
+            # normalised so `..` really leaves a folder; unknown target (`~`, `$DIR`, `-`): trust no local bin
+            target = Path(os.path.normpath(here / tokens[1]))
+            here = target if target.is_dir() else None
+        ecosystem, specs = _specs(tokens, here)
         for spec in specs:
             if install := parse_spec(ecosystem, spec):
                 if ecosystem == "crates.io":

@@ -792,7 +792,7 @@ def hook_answer(
     if not isinstance(tool_input, dict):
         return None
     if data.get("tool_name") == "Bash":
-        candidates = installs(str(tool_input.get("command", "")))
+        candidates = installs(str(tool_input.get("command", "")), str(data.get("cwd") or ""))
     else:
         candidates = added_in_edit(tool_input)
     if not candidates:

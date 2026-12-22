@@ -63,3 +63,18 @@ def test_exact_pins_are_kept() -> None:
     assert installs("bun add foo@2.0.0")[0].version == "2.0.0"
     assert installs("bun add foo@^2.0.0")[0].version is None
     assert installs("uv add 'foo>=1'")[0].version is None
+
+
+def test_bunx_of_a_tool_in_node_modules_installs_nothing(tmp_path):
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "node_modules" / ".bin" / "biome.exe").touch()
+    (tmp_path / "app").mkdir()
+    assert installs("cd app && bunx biome check . | tail -4", str(tmp_path)) == []
+    assert installs("bun x biome check", str(tmp_path / "app")) == []
+    assert [i.name for i in installs("bunx cowsay hi", str(tmp_path))] == ["cowsay"]
+    assert installs("npx -p cowsay biome", str(tmp_path)) != []
+    assert installs("bunx biome -p tsconfig.json", str(tmp_path)) == []
+    (tmp_path / "app" / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "app" / "node_modules" / ".bin" / "tsc").touch()
+    assert installs("cd .. && bunx tsc", str(tmp_path / "app")) != []
+    assert installs("cd $DIR && bunx tsc", str(tmp_path / "app")) != []
