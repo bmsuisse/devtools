@@ -45,6 +45,10 @@ class DataError(RuntimeError):
     """OSV, KEV or a registry could not be read completely."""
 
 
+class RegistryUnreachableError(DataError):
+    """Every retry against one URL failed (network error, 429 or 5xx)."""
+
+
 class AdvisorySource(Protocol):
     """What `advisories.scan` needs; `OsvClient` is the real one, tests pass a fake."""
 
@@ -87,7 +91,7 @@ class OsvClient:
         self._npm_times: dict[str, dict[str, str]] = {}
         # One entry per (ecosystem, name, version): the registries are asked once per run, however many lockfiles lock
         # it. A lookup that failed is remembered too, so a failing registry is not retried for every finding.
-        self._release_times: dict[PackageQuery, datetime | DataError | None] = {}
+        self._release_times: dict[PackageQuery, datetime | str | None] = {}  # a str is the message of a failed lookup
         self._unreachable: dict[str, int] = {}  # consecutive lookups per ecosystem that exhausted their retries
 
     def _request(self, method: str, url: str, *, allow_404: bool = False, **kwargs: Any) -> Any:
@@ -110,8 +114,9 @@ class OsvClient:
                         return response.json()
                     except ValueError as exc:
                         raise DataError(f"{url} returned invalid JSON") from exc
-            time.sleep(_retry_delay(response, attempt))
-        raise DataError(f"{url} unreachable: {last}")
+            if attempt + 1 < RETRY_ATTEMPTS:
+                time.sleep(_retry_delay(response, attempt))
+        raise RegistryUnreachableError(f"{url} unreachable: {last}")
 
     def query_batch(self, packages: Sequence[PackageQuery]) -> dict[PackageQuery, list[str]]:
         """Advisory ids per (ecosystem, name, version); follows every `next_page_token`."""
@@ -185,9 +190,10 @@ class OsvClient:
                             return parsedate_to_datetime(stamp).astimezone(UTC)
                         except (TypeError, ValueError) as exc:
                             raise DataError(f"{url} has an unreadable Last-Modified header {stamp!r}") from exc
-                time.sleep(_retry_delay(response, attempt))
+                if attempt + 1 < RETRY_ATTEMPTS:
+                    time.sleep(_retry_delay(response, attempt))
             else:
-                raise DataError(f"{url} unreachable: {last}")
+                raise RegistryUnreachableError(f"{url} unreachable: {last}")
         return None
 
     def _crates_release_time(self, name: str, version: str) -> datetime | None:
@@ -219,19 +225,23 @@ class OsvClient:
         and failures included. After `REGISTRY_TRIP_AFTER` consecutive unreachable lookups an ecosystem is skipped."""
         key: PackageQuery = (ecosystem, name, version)
         if key not in self._release_times:
-            if self._unreachable.get(ecosystem, 0) >= REGISTRY_TRIP_AFTER:
-                self._release_times[key] = DataError(f"{ecosystem} registry skipped: unreachable earlier in this run")
+            npm_known = ecosystem == "npm" and name in self._npm_times  # answered from memory, no request needed
+            if self._unreachable.get(ecosystem, 0) >= REGISTRY_TRIP_AFTER and not npm_known:
+                self._release_times[key] = f"{ecosystem} registry skipped: unreachable earlier in this run"
             else:
                 try:
                     self._release_times[key] = self._fetch_release_time(ecosystem, name, version)
-                    self._unreachable[ecosystem] = 0
+                    if not npm_known:
+                        self._unreachable[ecosystem] = 0
+                except RegistryUnreachableError as exc:
+                    self._release_times[key] = str(exc)
+                    self._unreachable[ecosystem] = self._unreachable.get(ecosystem, 0) + 1
                 except DataError as exc:
-                    self._release_times[key] = exc
-                    if " unreachable: " in str(exc):
-                        self._unreachable[ecosystem] = self._unreachable.get(ecosystem, 0) + 1
+                    self._release_times[key] = str(exc)
+                    self._unreachable[ecosystem] = 0  # the registry answered, so it is not down
         cached = self._release_times[key]
-        if isinstance(cached, DataError):
-            raise cached
+        if isinstance(cached, str):
+            raise DataError(cached)
         return cached
 
     def _fetch_release_time(self, ecosystem: Ecosystem, name: str, version: str) -> datetime | None:

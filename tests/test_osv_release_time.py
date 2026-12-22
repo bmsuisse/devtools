@@ -134,3 +134,64 @@ def test_retry_after_http_date_and_garbage(sleeps: list[float]) -> None:
     client.release_time("PyPI", "requests", "1.0.0")
     assert 25 < sleeps[0] <= 30
     assert sleeps[1] == 2 * osv.RETRY_BACKOFF_SECS
+
+
+def test_exhausted_retries_do_not_sleep_after_the_last_attempt(sleeps: list[float]) -> None:
+    session = FakeSession({"pypi.org": FakeResponse(503, headers={"Retry-After": "30"})})
+    client = OsvClient(session=session)  # type: ignore[arg-type]
+    with pytest.raises(DataError, match="unreachable"):
+        client.release_time("PyPI", "requests", "1.0.0")
+    assert len(session.urls) == osv.RETRY_ATTEMPTS
+    assert sleeps == [30.0] * (osv.RETRY_ATTEMPTS - 1)
+
+
+def test_answering_errors_reset_the_unreachable_count() -> None:
+    """Two outages, a 403 (the registry answered), two more outages: never three in a row, so no lookup is skipped."""
+
+    def answer(session: FakeSession) -> FakeResponse:
+        name = session.urls[-1].split("/")[-3]
+        if name == "forbidden":
+            return FakeResponse(403)
+        raise requests.ConnectionError("down")
+
+    session = FakeSession({})
+    session.routes = {"pypi.org": lambda: answer(session)}
+    client = OsvClient(session=session)  # type: ignore[arg-type]
+    for name in ("down1", "down2", "forbidden", "down3", "down4", "down5"):
+        with pytest.raises(DataError) as info:
+            client.release_time("PyPI", name, "1")
+        assert "skipped" not in str(info.value)
+    assert len(session.urls) == 5 * osv.RETRY_ATTEMPTS + 1  # the 403 is not retried
+    with pytest.raises(DataError, match="skipped"):  # down3..down5 are three in a row
+        client.release_time("PyPI", "down6", "1")
+
+
+def test_maven_retries_and_backs_off_per_repository(sleeps: list[float]) -> None:
+    answers = iter([FakeResponse(429, headers={"Retry-After": "5"}), MAVEN_OK])
+    session = FakeSession({"repo1.maven.org": lambda: next(answers)})
+    client = OsvClient(session=session)  # type: ignore[arg-type]
+    assert client.release_time("Maven", "org.foo:bar", "1.0.0") is not None
+    assert sleeps == [5.0]
+    assert len(session.urls) == 2
+
+
+def test_npm_versions_of_a_known_package_still_resolve_after_the_breaker_trips() -> None:
+    session = FakeSession({"registry.npmjs.org": NPM_OK})
+    client = OsvClient(session=session)  # type: ignore[arg-type]
+    client.release_time("npm", "left-pad", "1.0.0")
+    client._unreachable["npm"] = osv.REGISTRY_TRIP_AFTER
+    assert client.release_time("npm", "left-pad", "1.1.0") == datetime(2026, 2, 2, 3, 4, 5, tzinfo=UTC)
+    with pytest.raises(DataError, match="skipped"):
+        client.release_time("npm", "other", "1.0.0")
+    assert len(session.urls) == 1
+
+
+def test_cached_failures_raise_a_fresh_error_each_time() -> None:
+    client = OsvClient(session=FakeSession({"pypi.org": FakeResponse(403)}))  # type: ignore[arg-type]
+    errors = []
+    for _ in range(2):
+        with pytest.raises(DataError) as info:
+            client.release_time("PyPI", "requests", "1.0.0")
+        errors.append(info.value)
+    assert errors[0] is not errors[1]
+    assert str(errors[0]) == str(errors[1])
