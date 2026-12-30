@@ -95,6 +95,10 @@ NATIVE_BUILD_FEATURES: dict[tuple[str, str], str] = {
     ("openssl-sys", "vendored"): "feature vendored builds OpenSSL from source, minutes",
     ("libsqlite3-sys", "bundled-sqlcipher-vendored-openssl"): "builds SQLCipher and OpenSSL from source, minutes",
 }
+# Names that are never the package meant: blocked outright (`deny`) instead of asked about.
+WRONG_PACKAGES: dict[tuple[Ecosystem, str], str] = {
+    ("npm", "biome"): "`biome` on npm is an unrelated package; the linter is `@biomejs/biome`.",
+}
 # Approved, never asked about: what `init-app-stack` installs (templates/ and scripts/create.py of the skills repo) plus
 # what the owner approved on 2026-12-11 (pydantic-ai, fastmcp, azure-monitor-opentelemetry, react-native).
 # `bmsdna-*` and `@bmsuisse/*` are ours (INTERNAL_PREFIXES). Keep in sync when the templates change.
@@ -104,6 +108,7 @@ APPROVED: dict[Ecosystem, frozenset[str]] = {
             "fastapi",
             "granian",
             "pgdevkit",
+            "pgqueuer",
             "pydantic-settings",
             "pytest",
             "pytest-asyncio",
@@ -144,6 +149,7 @@ APPROVED: dict[Ecosystem, frozenset[str]] = {
             "react-native",
             "tailwind-merge",
             "tailwindcss",
+            "tsrs",
             "tw-animate-css",
             "typescript",
             "vite",
@@ -380,8 +386,6 @@ _CRATE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _CARGO_REQ = re.compile(r"[\w.^~=<>*, +-]+")
 _FEATURE = re.compile(r"[A-Za-z0-9_.+-]+")
 _NPM_DEP = re.compile(r'"(@?[\w./-]+)"\s*:\s*"(?:[\^~<>=]*\d[^"]*|latest|\*)"')
-_PY_DEP_SPEC = re.compile(r"""["']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?\s*(?:==|>=|<=|~=|!=|<|>)[^"']*["']""")
-_PY_DEP_BARE = re.compile(r"""^\s*["']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?["'],?\s*$""", re.MULTILINE)
 _REQ_LINE = re.compile(r"^([A-Za-z][\w.-]*)(?:\[[^\]]*\])?\s*(?:[<>=~!;].*)?$", re.MULTILINE)
 
 
@@ -726,8 +730,29 @@ def _edited_text(tool_input: dict[str, Any], existing: str) -> str:
     for edit in edits:
         old, new = edit.get("old_string"), edit.get("new_string")
         if isinstance(old, str) and isinstance(new, str) and old in text:
-            text = text.replace(old, new, 1)
+            text = text.replace(old, new, -1 if edit.get("replace_all") else 1)
     return text
+
+
+def _pyproject_deps(text: str) -> dict[str, Install]:
+    """Packages a pyproject.toml declares: dependencies, extras, dependency groups and build requirements only."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    project = doc.get("project") or {}
+    specs: list[Any] = list(project.get("dependencies") or [])
+    for extra in (project.get("optional-dependencies") or {}).values():
+        specs += extra if isinstance(extra, list) else []
+    for group in (doc.get("dependency-groups") or {}).values():
+        specs += group if isinstance(group, list) else []
+    specs += (doc.get("build-system") or {}).get("requires") or []
+    specs += ((doc.get("tool") or {}).get("uv") or {}).get("dev-dependencies") or []
+    out: dict[str, Install] = {}
+    for spec in specs:
+        if isinstance(spec, str) and (install := parse_spec("PyPI", spec.split(";", 1)[0].strip())):
+            out.setdefault(install.name, install)
+    return out
 
 
 def added_in_edit(tool_input: dict[str, Any]) -> list[Install]:
@@ -741,11 +766,16 @@ def added_in_edit(tool_input: dict[str, Any]) -> list[Install]:
             before = ""
         known = _cargo_deps(before)
         return [i for name, i in _cargo_deps(_edited_text(tool_input, before)).items() if name not in known]
+    if fname == "pyproject.toml":
+        try:
+            before = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            before = ""
+        known = _pyproject_deps(before)
+        return [i for name, i in _pyproject_deps(_edited_text(tool_input, before)).items() if name not in known]
     ecosystem: Ecosystem
     if fname == "package.json":
         ecosystem, patterns = "npm", [_NPM_DEP]
-    elif fname == "pyproject.toml":
-        ecosystem, patterns = "PyPI", [_PY_DEP_SPEC, _PY_DEP_BARE]
     elif re.fullmatch(r"requirements.*\.txt", fname):
         ecosystem, patterns = "PyPI", [_REQ_LINE]
     else:
@@ -784,10 +814,20 @@ def check(candidates: list[Install], cwd: str, registry: Registry, limits: Limit
     return heavy
 
 
+def _answer(decision: str, reason: str) -> dict[str, Any]:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
 def hook_answer(
     data: dict[str, Any], registry_factory: Callable[[], Registry] = PublicRegistry, limits: Limits | None = None
 ) -> dict[str, Any] | None:
-    """The `PreToolUse` hook output for a Claude Code hook payload: `ask` for a heavy install, else None."""
+    """The `PreToolUse` hook output for a Claude Code hook payload: `ask` for a heavy install, `deny` for a wrong package name (`WRONG_PACKAGES`), else None."""
     tool_input = data.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
@@ -797,6 +837,8 @@ def hook_answer(
         candidates = added_in_edit(tool_input)
     if not candidates:
         return None
+    if wrong := [c for c in candidates if (c.ecosystem, c.name) in WRONG_PACKAGES]:
+        return _answer("deny", " ".join(WRONG_PACKAGES[(c.ecosystem, c.name)] for c in wrong))
     heavy = check(candidates, str(data.get("cwd") or ""), registry_factory(), limits)
     if not heavy:
         return None
@@ -804,13 +846,7 @@ def hook_answer(
         "Please confirm this dependency: " + "; ".join(v.summary for v in heavy) + ". "
         "Approve only if this is really needed; a smaller alternative or an existing dependency is usually enough."
     )
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
-            "permissionDecisionReason": reason,
-        }
-    }
+    return _answer("ask", reason)
 
 
 def run_hook(stdin_text: str, registry_factory: Callable[[], Registry] = PublicRegistry) -> str:

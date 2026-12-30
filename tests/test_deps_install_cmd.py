@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from bmsdna.devtools.deps.install_cmd import Install, installs
@@ -78,3 +80,9 @@ def test_bunx_of_a_tool_in_node_modules_installs_nothing(tmp_path):
     (tmp_path / "app" / "node_modules" / ".bin" / "tsc").touch()
     assert installs("cd .. && bunx tsc", str(tmp_path / "app")) != []
     assert installs("cd $DIR && bunx tsc", str(tmp_path / "app")) != []
+
+
+def test_npx_package_flag_names_what_is_fetched(tmp_path: Path) -> None:
+    assert [i.name for i in installs("npx --package=@biomejs/biome biome check .", str(tmp_path))] == ["@biomejs/biome"]
+    assert [i.name for i in installs("npx -p @biomejs/biome biome check .", str(tmp_path))] == ["@biomejs/biome"]
+    assert [i.name for i in installs("npx -p biome other", str(tmp_path))] == ["biome"]

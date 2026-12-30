@@ -178,9 +178,29 @@ def test_manifest_edits_name_only_new_packages(tmp_path: Path) -> None:
     manifest = tmp_path / "pyproject.toml"
     manifest.write_text('[project]\nname = "app"\nrequires-python = ">=3.11"\ndependencies = [\n  "old>=1",\n]\n')
     new = 'dependencies = [\n  "old>=1",\n  "fat>=2",\n  "bare",\n]'
-    added = added_in_edit({"file_path": str(manifest), "new_string": new})
+    old = 'dependencies = [\n  "old>=1",\n]'
+    added = added_in_edit({"file_path": str(manifest), "old_string": old, "new_string": new})
     assert [i.name for i in added] == ["fat", "bare"]
     assert added_in_edit({"file_path": str(tmp_path / "README.md"), "new_string": new}) == []
+
+
+def test_pyproject_edit_ignores_non_dependency_lists(tmp_path: Path) -> None:
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text(
+        '[project]\nname = "app"\ndependencies = [\n  "old>=1",\n]\n[tool.setuptools]\npackages = [\n  "backend",\n]\n'
+    )
+    other = {"file_path": str(manifest), "old_string": '"backend",', "new_string": '"backend",\n  "torch",'}
+    assert added_in_edit(other) == []
+    version = {"file_path": str(manifest), "old_string": '"old>=1"', "new_string": '"old>=2"'}
+    assert added_in_edit(version) == []
+    new_dep = {"file_path": str(manifest), "old_string": '"old>=1",', "new_string": '"old>=1",\n  "torch>=2",'}
+    assert [i.name for i in added_in_edit(new_dep)] == ["torch"]
+    group = {
+        "file_path": str(manifest),
+        "old_string": "[tool.setuptools]",
+        "new_string": '[dependency-groups]\ndev = ["pytest>=9"]\n[tool.setuptools]',
+    }
+    assert [i.name for i in added_in_edit(group)] == ["pytest"]
 
 
 def test_package_json_edit_skips_version_and_engines(tmp_path: Path) -> None:
@@ -459,3 +479,29 @@ def test_native_build_features_only_count_when_the_feature_is_on() -> None:
     reg.crates = {"duckdb": crates(100), "openssl": crates(10)}
     assert verdicts("cargo add duckdb", reg) == []
     assert verdicts("cargo add openssl -F vendored-extra", reg) == []
+
+
+def test_hook_denies_the_wrong_biome_but_not_the_right_one() -> None:
+    def answer(command: str) -> dict | None:
+        return hook_answer(
+            {"tool_name": "Bash", "cwd": "/nonexistent", "tool_input": {"command": command}}, FakeRegistry
+        )
+
+    wrong = answer("bun add -d biome")
+    assert wrong is not None
+    body = wrong["hookSpecificOutput"]
+    assert body["permissionDecision"] == "deny" and "@biomejs/biome" in body["permissionDecisionReason"]
+    assert answer("bun add -d @biomejs/biome") is None
+
+
+def test_pyproject_edit_sees_legacy_uv_dev_dependencies_and_replace_all(tmp_path: Path) -> None:
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text('# old>=1\n[project]\nname = "app"\ndependencies = ["old>=1"]\n')
+    legacy = {
+        "file_path": str(manifest),
+        "old_string": 'name = "app"',
+        "new_string": 'name = "app"\n[tool.uv]\ndev-dependencies = ["torch>=2"]',
+    }
+    assert [i.name for i in added_in_edit(legacy)] == ["torch"]
+    everywhere = {"file_path": str(manifest), "old_string": "old>=1", "new_string": "torch>=2", "replace_all": True}
+    assert [i.name for i in added_in_edit(everywhere)] == ["torch"]
