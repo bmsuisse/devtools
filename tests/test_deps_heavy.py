@@ -479,3 +479,16 @@ def test_native_build_features_only_count_when_the_feature_is_on() -> None:
     reg.crates = {"duckdb": crates(100), "openssl": crates(10)}
     assert verdicts("cargo add duckdb", reg) == []
     assert verdicts("cargo add openssl -F vendored-extra", reg) == []
+
+
+def test_hook_denies_the_wrong_biome_but_not_the_right_one() -> None:
+    def answer(command: str) -> dict | None:
+        return hook_answer(
+            {"tool_name": "Bash", "cwd": "/nonexistent", "tool_input": {"command": command}}, FakeRegistry
+        )
+
+    wrong = answer("bun add -d biome")
+    assert wrong is not None
+    body = wrong["hookSpecificOutput"]
+    assert body["permissionDecision"] == "deny" and "@biomejs/biome" in body["permissionDecisionReason"]
+    assert answer("bun add -d @biomejs/biome") is None

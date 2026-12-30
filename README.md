@@ -1612,7 +1612,7 @@ stdin and answers `permissionDecision: ask` when a Bash command (`uv add`, `uv p
 `bun|npm|pnpm|yarn add|install`, `bunx|npx`, `cargo add|install`) or an edit of `package.json` / `pyproject.toml` /
 `requirements*.txt` / `Cargo.toml` adds a heavy package, so the user sees the numbers and confirms. Only what is **new** is
 looked at: a package already named in the nearest manifest is skipped, and a manifest edit is compared with the file before
-it. It always exits 0 and prints nothing when there is no opinion.
+it. The one name it denies outright is bare `biome` (an unrelated npm package; the linter is `@biomejs/biome`). It always exits 0 and prints nothing when there is no opinion.
 
 - **Always asked, with a reason** (static lists in `deps/heavy.py`): NiceGUI (build a real React app with `init-app-stack`),
   langchain / langgraph and their family (we prefer pydantic-ai), pdfjs-dist / react-pdf (render PDFs on the server with
