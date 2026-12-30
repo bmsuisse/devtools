@@ -104,6 +104,7 @@ APPROVED: dict[Ecosystem, frozenset[str]] = {
             "fastapi",
             "granian",
             "pgdevkit",
+            "pgqueuer",
             "pydantic-settings",
             "pytest",
             "pytest-asyncio",
@@ -144,6 +145,7 @@ APPROVED: dict[Ecosystem, frozenset[str]] = {
             "react-native",
             "tailwind-merge",
             "tailwindcss",
+            "tsrs",
             "tw-animate-css",
             "typescript",
             "vite",
@@ -380,8 +382,6 @@ _CRATE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _CARGO_REQ = re.compile(r"[\w.^~=<>*, +-]+")
 _FEATURE = re.compile(r"[A-Za-z0-9_.+-]+")
 _NPM_DEP = re.compile(r'"(@?[\w./-]+)"\s*:\s*"(?:[\^~<>=]*\d[^"]*|latest|\*)"')
-_PY_DEP_SPEC = re.compile(r"""["']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?\s*(?:==|>=|<=|~=|!=|<|>)[^"']*["']""")
-_PY_DEP_BARE = re.compile(r"""^\s*["']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?["'],?\s*$""", re.MULTILINE)
 _REQ_LINE = re.compile(r"^([A-Za-z][\w.-]*)(?:\[[^\]]*\])?\s*(?:[<>=~!;].*)?$", re.MULTILINE)
 
 
@@ -730,6 +730,26 @@ def _edited_text(tool_input: dict[str, Any], existing: str) -> str:
     return text
 
 
+def _pyproject_deps(text: str) -> dict[str, Install]:
+    """Packages a pyproject.toml declares: dependencies, extras, dependency groups and build requirements only."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    project = doc.get("project") or {}
+    specs: list[Any] = list(project.get("dependencies") or [])
+    for extra in (project.get("optional-dependencies") or {}).values():
+        specs += extra if isinstance(extra, list) else []
+    for group in (doc.get("dependency-groups") or {}).values():
+        specs += group if isinstance(group, list) else []
+    specs += (doc.get("build-system") or {}).get("requires") or []
+    out: dict[str, Install] = {}
+    for spec in specs:
+        if isinstance(spec, str) and (install := parse_spec("PyPI", spec.split(";", 1)[0].strip())):
+            out.setdefault(install.name, install)
+    return out
+
+
 def added_in_edit(tool_input: dict[str, Any]) -> list[Install]:
     """Packages an Edit/Write puts into a manifest that its file did not name before."""
     path = str(tool_input.get("file_path", ""))
@@ -741,11 +761,16 @@ def added_in_edit(tool_input: dict[str, Any]) -> list[Install]:
             before = ""
         known = _cargo_deps(before)
         return [i for name, i in _cargo_deps(_edited_text(tool_input, before)).items() if name not in known]
+    if fname == "pyproject.toml":
+        try:
+            before = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            before = ""
+        known = _pyproject_deps(before)
+        return [i for name, i in _pyproject_deps(_edited_text(tool_input, before)).items() if name not in known]
     ecosystem: Ecosystem
     if fname == "package.json":
         ecosystem, patterns = "npm", [_NPM_DEP]
-    elif fname == "pyproject.toml":
-        ecosystem, patterns = "PyPI", [_PY_DEP_SPEC, _PY_DEP_BARE]
     elif re.fullmatch(r"requirements.*\.txt", fname):
         ecosystem, patterns = "PyPI", [_REQ_LINE]
     else:

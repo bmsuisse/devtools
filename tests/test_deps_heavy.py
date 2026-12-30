@@ -178,9 +178,29 @@ def test_manifest_edits_name_only_new_packages(tmp_path: Path) -> None:
     manifest = tmp_path / "pyproject.toml"
     manifest.write_text('[project]\nname = "app"\nrequires-python = ">=3.11"\ndependencies = [\n  "old>=1",\n]\n')
     new = 'dependencies = [\n  "old>=1",\n  "fat>=2",\n  "bare",\n]'
-    added = added_in_edit({"file_path": str(manifest), "new_string": new})
+    old = 'dependencies = [\n  "old>=1",\n]'
+    added = added_in_edit({"file_path": str(manifest), "old_string": old, "new_string": new})
     assert [i.name for i in added] == ["fat", "bare"]
     assert added_in_edit({"file_path": str(tmp_path / "README.md"), "new_string": new}) == []
+
+
+def test_pyproject_edit_ignores_non_dependency_lists(tmp_path: Path) -> None:
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text(
+        '[project]\nname = "app"\ndependencies = [\n  "old>=1",\n]\n[tool.setuptools]\npackages = [\n  "backend",\n]\n'
+    )
+    other = {"file_path": str(manifest), "old_string": '"backend",', "new_string": '"backend",\n  "torch",'}
+    assert added_in_edit(other) == []
+    version = {"file_path": str(manifest), "old_string": '"old>=1"', "new_string": '"old>=2"'}
+    assert added_in_edit(version) == []
+    new_dep = {"file_path": str(manifest), "old_string": '"old>=1",', "new_string": '"old>=1",\n  "torch>=2",'}
+    assert [i.name for i in added_in_edit(new_dep)] == ["torch"]
+    group = {
+        "file_path": str(manifest),
+        "old_string": "[tool.setuptools]",
+        "new_string": '[dependency-groups]\ndev = ["pytest>=9"]\n[tool.setuptools]',
+    }
+    assert [i.name for i in added_in_edit(group)] == ["pytest"]
 
 
 def test_package_json_edit_skips_version_and_engines(tmp_path: Path) -> None:
