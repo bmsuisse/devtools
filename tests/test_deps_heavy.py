@@ -492,3 +492,16 @@ def test_hook_denies_the_wrong_biome_but_not_the_right_one() -> None:
     body = wrong["hookSpecificOutput"]
     assert body["permissionDecision"] == "deny" and "@biomejs/biome" in body["permissionDecisionReason"]
     assert answer("bun add -d @biomejs/biome") is None
+
+
+def test_pyproject_edit_sees_legacy_uv_dev_dependencies_and_replace_all(tmp_path: Path) -> None:
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text('# old>=1\n[project]\nname = "app"\ndependencies = ["old>=1"]\n')
+    legacy = {
+        "file_path": str(manifest),
+        "old_string": 'name = "app"',
+        "new_string": 'name = "app"\n[tool.uv]\ndev-dependencies = ["torch>=2"]',
+    }
+    assert [i.name for i in added_in_edit(legacy)] == ["torch"]
+    everywhere = {"file_path": str(manifest), "old_string": "old>=1", "new_string": "torch>=2", "replace_all": True}
+    assert [i.name for i in added_in_edit(everywhere)] == ["torch"]

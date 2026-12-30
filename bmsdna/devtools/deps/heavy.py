@@ -730,7 +730,7 @@ def _edited_text(tool_input: dict[str, Any], existing: str) -> str:
     for edit in edits:
         old, new = edit.get("old_string"), edit.get("new_string")
         if isinstance(old, str) and isinstance(new, str) and old in text:
-            text = text.replace(old, new, 1)
+            text = text.replace(old, new, -1 if edit.get("replace_all") else 1)
     return text
 
 
@@ -747,6 +747,7 @@ def _pyproject_deps(text: str) -> dict[str, Install]:
     for group in (doc.get("dependency-groups") or {}).values():
         specs += group if isinstance(group, list) else []
     specs += (doc.get("build-system") or {}).get("requires") or []
+    specs += ((doc.get("tool") or {}).get("uv") or {}).get("dev-dependencies") or []
     out: dict[str, Install] = {}
     for spec in specs:
         if isinstance(spec, str) and (install := parse_spec("PyPI", spec.split(";", 1)[0].strip())):

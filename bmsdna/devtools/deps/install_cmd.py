@@ -123,8 +123,25 @@ def _first_arg(args: list[str]) -> list[str]:
     return _positional(args)[:1]
 
 
+def _package_flags(args: list[str]) -> list[str]:
+    """Values of `-p X` / `--package X` / `--package=X` before the tool name: what `npx` fetches instead of the tool."""
+    out: list[str] = []
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        arg = args[i]
+        if arg in ("-p", "--package") and i + 1 < len(args):
+            out.append(args[i + 1])
+            i += 1
+        elif arg.startswith(("--package=", "-p=")):
+            out.append(arg.split("=", 1)[1])
+        i += 1
+    return out
+
+
 def _exec_arg(args: list[str], cwd: Path | None) -> list[str]:
     """What `bunx|npx <pkg>` would fetch: nothing if a `node_modules/.bin` above `cwd` already has it."""
+    if packages := _package_flags(args):
+        return packages
     first = _first_arg(args)
     # `-p other-pkg tool` fetches `other-pkg` even when `tool` is local
     flags = args[: args.index(first[0])] if first else []  # `tsc -p x`: that `-p` is the tool's own
